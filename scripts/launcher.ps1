@@ -346,6 +346,25 @@ function Set-StartEnvironment($b) {
         if (-not (Test-Path (Join-Path $own $sdk[1])) -and (Test-Path (Join-Path $shared $sdk[1]))) { Set-Item "env:$($sdk[2])" $shared }
     }
 }
+# A build's first start has an empty cache: no list of the pipelines the game makes (it is written as the game
+# loads), so a warm-up there translates the shaders and builds no pipelines ("0 pipelines known"). The list is the
+# title's own (the same for every build), so a new cache gets a copy of the fullest one beside it. The pipelines
+# themselves (host-pipelines.bin) and the warm-up's own records are the build's and are not copied.
+function Copy-PipelineBook {
+    $to = Join-Path $env:LONGROAD_CACHE_DIR 'pipelines'
+    if (Test-Path (Join-Path $to 'known-pipelines.bin')) { return $null }
+    $from = Get-ChildItem (Split-Path $env:LONGROAD_CACHE_DIR -Parent) -Directory -ErrorAction SilentlyContinue |
+        Where-Object FullName -ne $env:LONGROAD_CACHE_DIR |
+        ForEach-Object { Get-Item (Join-Path $_.FullName 'pipelines\known-pipelines.bin') -ErrorAction SilentlyContinue } |
+        Sort-Object Length, LastWriteTime -Descending | Select-Object -First 1
+    if (-not $from) { return $null }
+    New-Item -ItemType Directory -Force $to | Out-Null
+    foreach ($file in 'known-pipelines.bin', 'known-shaders.bin', 'static-samplers.txt', 'early-pipelines.txt', 'slow-pipelines.txt') {
+        $src = Join-Path $from.DirectoryName $file
+        if (Test-Path $src) { Copy-Item $src $to -Force }
+    }
+    Split-Path (Split-Path $from.DirectoryName -Parent) -Leaf
+}
 function ConvertTo-Arg([string]$s) { if ($s -match '^[\w\-.:\\]+$') { $s } else { "'" + ($s -replace "'", "''") + "'" } }
 
 # ---- Actions -------------------------------------------------------------------------------------------------------
@@ -355,6 +374,7 @@ $btnPlay.Add_Click({
     if (Get-Process $gameProcess -ErrorAction SilentlyContinue) { $status.Text = 'The game is running already.'; return }
     Read-Options
     Set-StartEnvironment $b
+    $seeded = Copy-PipelineBook
     $play = Join-Path $b.Path 'scripts\play-longroad.ps1'
     $args2 = (Get-PlayArgs | ForEach-Object { ConvertTo-Arg $_ }) -join ' '
     if ($optWarm.Checked) { $args2 += ' -Preload' }
@@ -370,6 +390,7 @@ $btnPlay.Add_Click({
     if (Test-Path $presence) { Start-Process powershell.exe -WindowStyle Hidden -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$presence`"", '-Mode', "`"$($b.Kind)`"") }
     $status.ForeColor = $C.Dim
     $status.Text = "Starting the $($b.Kind.ToLower()). The first minute is loading$(if ($optWarm.Checked) { ', after the warm-up' })."
+    if ($seeded) { $status.Text += " Its new cache got the pipeline list of $seeded." }
     if ($optQuit.Value -gt 0) {
         $timer = Join-Path $PSScriptRoot 'quit-timer.ps1'
         Start-Process powershell.exe -WindowStyle Hidden -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-STA', '-File', "`"$timer`"", '-Minutes', "$($optQuit.Value)", '-Process', $gameProcess)
