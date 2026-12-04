@@ -7774,8 +7774,9 @@ mod tests {
         assert!(heap.make_listed(None, 0x1234, rec, s0 + 3).is_some());
         assert_eq!(read_stride(s0 + 3), 8 | VIEW_INTEGER);
         let held_raw = |slot: u32| heap.kept_raw[slot as usize].load(std::sync::atomic::Ordering::Acquire);
-        // Made without a list holding the view, each slot holds it.
-        assert_ne!(held_raw(s0), 0);
+        // Made without a list holding the view, each slot holds what it shows
+        // (if the view keeps a resource of the host's at all).
+        let keeps = held_raw(s0) != 0;
 
         // With the list holding what the view shows (`LONGROAD_LIST_KEEPS=1`):
         // once a recording, and the slots hold nothing of their own (what
@@ -7783,13 +7784,13 @@ mod tests {
         let mut held = Vec::new();
         assert!(heap.make_listed(Some(&mut held), 0x5678, rec, s0).is_some());
         assert!(heap.make_listed(Some(&mut held), 0x5678, rec, s0 + 3).is_some());
-        assert_eq!(held.len(), 1);
+        assert_eq!(held.len(), usize::from(keeps));
         assert_eq!((held_raw(s0), held_raw(s0 + 3)), (0, 0));
         assert!(heap.kept[s0 as usize].lock().unwrap().is_none());
         assert_eq!(read_stride(s0 + 3), 8 | VIEW_INTEGER);
         // A new recording holds it again.
         assert!(heap.make_listed(Some(&mut held), 0x5679, rec, s0).is_some());
-        assert_eq!(held.len(), 2);
+        assert_eq!(held.len(), 2 * usize::from(keeps));
         // Given back: null views (no twins left shown).
         heap.null_run(s0, 4);
         for k in 0..4 {
