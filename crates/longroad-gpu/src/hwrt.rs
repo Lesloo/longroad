@@ -370,6 +370,88 @@ fn title_readable(addr: u64, len: u64) -> bool {
     len > 0 && readable_len(addr, len) >= len
 }
 
+/// `LONGROAD_HW_RT_SOFT_READS` (on unless `0`; from Darner fa0b1fc, f41): the
+/// title memory the BLAS inputs come from (transforms, quant24 vertices,
+/// meshlet and plain indices) is copied out as the GPU side reads title
+/// memory ([`read_title`]), not read in place after [`title_readable`], which
+/// makes every view the runtime keeps in its books alone
+/// (`LONGROAD_SOFT_VIEWS`) a mapping of the host's first ([`readable_len`]):
+/// 1,584-4,490 such mappings every 10 s while the world streams in with RT on
+/// ("asked for by the GPU side", foldprof-on, 2026-12-03), none with RT off;
+/// Darner measured driving with RT at 12.5-17.5 fps before, 20-35 after (RTX
+/// 5090). The same bytes are read: where a copy cannot be made, the old path.
+fn soft_reads() -> bool {
+    crate::toggled!("LONGROAD_HW_RT_SOFT_READS")
+}
+
+/// `len` bytes of title memory at `addr`, read as the GPU side reads it
+/// ([`crate::host::read_into`]: views in the runtime's books alone from
+/// their pages, no view of the host's made); `None` if a page is not there.
+fn read_title(addr: u64, len: usize) -> Option<Vec<u8>> {
+    if addr == 0 || len == 0 {
+        return None;
+    }
+    let mut bytes = vec![0u8; len];
+    crate::host::read_into(addr as *const u8, &mut bytes).then_some(bytes)
+}
+
+/// The little-endian `u32` at byte `at` of `b`.
+#[inline]
+fn word_at(b: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
+}
+
+/// How the BLAS inputs were read since the start: by copies, in place
+/// (switch off or a copy refused), for the report line.
+static SOFT_READ_STATS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
+fn soft_read_noted(copied: bool) {
+    SOFT_READ_STATS[usize::from(!copied)].fetch_add(1, Ordering::Relaxed);
+}
+
+/// The largest of the `count` indices (16-bit or 32-bit) at `at` (`bytes`
+/// of title memory, at least the indices), read as [`soft_reads`] says;
+/// `None` if they cannot be read.
+fn max_index(at: u64, bytes: u64, count: u32, sixteen: bool) -> Option<u32> {
+    let n = count as usize;
+    if soft_reads()
+        && let Some(b) = read_title(at, bytes as usize)
+    {
+        soft_read_noted(true);
+        return Some(if sixteen {
+            (0..n).map(|i| u32::from(u16::from_le_bytes([b[2 * i], b[2 * i + 1]]))).max().unwrap_or(0)
+        } else {
+            (0..n).map(|i| word_at(&b, 4 * i)).max().unwrap_or(0)
+        });
+    }
+    soft_read_noted(false);
+    if !title_readable(at, bytes) {
+        return None;
+    }
+    // SAFETY: `title_readable` verified `bytes`, which hold the `count` indices.
+    Some(unsafe {
+        if sixteen {
+            std::slice::from_raw_parts(at as *const u16, n).iter().copied().max().map_or(0, u32::from)
+        } else {
+            std::slice::from_raw_parts(at as *const u32, n).iter().copied().max().unwrap_or(0)
+        }
+    })
+}
+
+/// A transform's 48 bytes at `at`, read as [`soft_reads`] says; `None` if
+/// they cannot be read.
+fn transform_bytes(at: u64) -> Option<[u8; 48]> {
+    if soft_reads()
+        && let Some(b) = read_title(at, 48)
+    {
+        soft_read_noted(true);
+        return b.try_into().ok();
+    }
+    soft_read_noted(false);
+    // SAFETY: `title_readable(at, 48)` verified.
+    title_readable(at, 48).then(|| unsafe { (at as *const [u8; 48]).read_unaligned() })
+}
+
 #[inline]
 fn align_stage(stage: &mut Vec<u8>) -> u64 {
     let rem = stage.len() & 15;
@@ -392,6 +474,111 @@ fn align_stage(stage: &mut Vec<u8>) -> u64 {
 ///   triangles `(i0_loc:7, i1_loc:7, i2_loc:7, meshlet_id:11)`
 /// - `[vertex_indices_off ..]`: `u16` vertex indices referenced by `base_vi + i_loc`
 fn decode_rockstar_meshlet_ib(
+    ib_va: u64,
+    icount: u32,
+    vertex_count: u32,
+    flip_winding: bool,
+    stage: &mut Vec<u8>,
+) -> Option<(u64, u32)> {
+    if soft_reads()
+        && let Some(done) = decode_rockstar_meshlet_ib_read(ib_va, icount, vertex_count, flip_winding, stage)
+    {
+        soft_read_noted(true);
+        return done;
+    }
+    soft_read_noted(false);
+    decode_rockstar_meshlet_ib_mapped(ib_va, icount, vertex_count, flip_winding, stage)
+}
+
+/// [`decode_rockstar_meshlet_ib_mapped`] from copies ([`read_title`]): `None`
+/// if a part could not be read (the caller then reads in place), else the
+/// decode's answer, the same triangles.
+fn decode_rockstar_meshlet_ib_read(
+    ib_va: u64,
+    icount: u32,
+    vertex_count: u32,
+    flip_winding: bool,
+    stage: &mut Vec<u8>,
+) -> Option<Option<(u64, u32)>> {
+    let ib = ib_va & !3;
+    let req_tris = icount / 3;
+    if ib == 0 || req_tris == 0 || vertex_count == 0 {
+        return Some(None);
+    }
+    let head = read_title(ib, 12)?;
+    let num_meshlets = word_at(&head, 0) & 0x1_FFFF;
+    let num_packed_tris = word_at(&head, 4);
+    let tris = req_tris.min(num_packed_tris);
+    if num_meshlets == 0 || tris == 0 {
+        return Some(None);
+    }
+    let packed_tris_off = 12usize + num_meshlets as usize * 16;
+    let used_end = packed_tris_off + tris as usize * 4;
+    let vertex_indices_off = (packed_tris_off as u64).checked_add(u64::from(num_packed_tris) * 4)?;
+    let body = read_title(ib, used_end)?;
+    let base_of = |meshlet_id: u32| {
+        let m_off = 12 + meshlet_id as usize * 16;
+        let (m0, m1) = (word_at(&body, m_off), word_at(&body, m_off + 4));
+        ((m0 << 2) & 0x1_0000) | (m1 & 0xFFFF)
+    };
+    // The vertex indices the triangles reach (each at most `base_vi` (17
+    // bits) + a 7-bit local index): just those are read.
+    let mut reach = 0u32;
+    for t in 0..tris as usize {
+        let packed = word_at(&body, packed_tris_off + t * 4);
+        let meshlet_id = (packed >> 21) & 0x7FF;
+        if meshlet_id < num_meshlets {
+            let max_loc = (packed & 0x7F).max((packed >> 7) & 0x7F).max((packed >> 14) & 0x7F);
+            reach = reach.max(base_of(meshlet_id) + max_loc + 1);
+        }
+    }
+    let vi_addr = ib.checked_add(vertex_indices_off)?;
+    let vi = if reach == 0 { Vec::new() } else { read_title(vi_addr, reach as usize * 2)? };
+    let vi_at = |i: u32| u16::from_le_bytes([vi[i as usize * 2], vi[i as usize * 2 + 1]]);
+
+    let stage_off = align_stage(stage);
+    stage.reserve((tris as usize) * 6);
+    let mut bad_tris = 0u32;
+    for t in 0..tris as usize {
+        let packed = word_at(&body, packed_tris_off + t * 4);
+        let (i0_loc, i1_loc, i2_loc) = (packed & 0x7F, (packed >> 7) & 0x7F, (packed >> 14) & 0x7F);
+        let meshlet_id = (packed >> 21) & 0x7FF;
+        if meshlet_id >= num_meshlets {
+            bad_tris += 1;
+            stage.extend_from_slice(&[0u8; 6]);
+            continue;
+        }
+        let base_vi = base_of(meshlet_id);
+        let (mut v0, v1, mut v2) = (vi_at(base_vi + i0_loc), vi_at(base_vi + i1_loc), vi_at(base_vi + i2_loc));
+        if flip_winding {
+            std::mem::swap(&mut v0, &mut v2);
+        }
+        if u32::from(v0) >= vertex_count || u32::from(v1) >= vertex_count || u32::from(v2) >= vertex_count {
+            bad_tris += 1;
+            stage.extend_from_slice(&[0u8; 6]);
+            continue;
+        }
+        stage.extend_from_slice(&v0.to_le_bytes());
+        stage.extend_from_slice(&v1.to_le_bytes());
+        stage.extend_from_slice(&v2.to_le_bytes());
+    }
+    if bad_tris > 0 {
+        static BAD_MESHLET: AtomicU64 = AtomicU64::new(0);
+        if BAD_MESHLET.fetch_add(1, Ordering::Relaxed) < 8 {
+            tracing::warn!(
+                ib = format_args!("{ib_va:#x}"),
+                tris,
+                bad_tris,
+                num_meshlets,
+                vertex_count,
+                "hwrt: meshlet IB had out-of-range triangles (degenerated)"
+            );
+        }
+    }
+    Some(Some((stage_off, tris * 3)))
+}
+
+fn decode_rockstar_meshlet_ib_mapped(
     ib_va: u64,
     icount: u32,
     vertex_count: u32,
@@ -507,6 +694,70 @@ fn decode_rockstar_meshlet_ib(
 /// - `vb - 0x20`: `bias: [f32; 3]`, `swizzle: u32` (`0`, `1`, `2`)
 /// - `vb - 0x10`: `scale: [f32; 3]`
 fn decode_rockstar_quant24_vb(
+    vb_va: u64,
+    vcount: u32,
+    stride: u64,
+    stage: &mut Vec<u8>,
+) -> Option<(u64, [f32; 3], [f32; 3], u32, [f32; 3])> {
+    if soft_reads()
+        && let Some(done) = decode_rockstar_quant24_vb_read(vb_va, vcount, stride, stage)
+    {
+        soft_read_noted(true);
+        return done;
+    }
+    soft_read_noted(false);
+    decode_rockstar_quant24_vb_mapped(vb_va, vcount, stride, stage)
+}
+
+/// [`decode_rockstar_quant24_vb_mapped`] from one copy of the header and the
+/// vertices ([`read_title`]): `None` if it could not be read (the caller then
+/// reads in place), else the decode's answer, the same positions.
+#[allow(clippy::type_complexity)]
+fn decode_rockstar_quant24_vb_read(
+    vb_va: u64,
+    vcount: u32,
+    stride: u64,
+    stage: &mut Vec<u8>,
+) -> Option<Option<(u64, [f32; 3], [f32; 3], u32, [f32; 3])>> {
+    let actual_stride = (stride & 0x7FFF).max(8) as usize;
+    if vb_va < 0x20 || vcount == 0 {
+        return Some(None);
+    }
+    let vbytes = (vcount as usize - 1).checked_mul(actual_stride)?.checked_add(8)?;
+    let b = read_title(vb_va - 0x20, 0x20 + vbytes)?;
+    let f = |i: usize| f32::from_bits(word_at(&b, i * 4));
+    let (bias, swizzle, scale) = ([f(0), f(1), f(2)], word_at(&b, 12), [f(4), f(5), f(6)]);
+    if !bias.iter().all(|f| f.is_finite()) || !scale.iter().all(|f| f.is_finite()) {
+        return Some(None);
+    }
+    let stage_off = align_stage(stage);
+    stage.reserve((vcount as usize) * 12);
+    let mut first_pos = [0.0f32; 3];
+    for i in 0..vcount as usize {
+        let at = 0x20 + i * actual_stride;
+        let (w0, w1) = (word_at(&b, at), word_at(&b, at + 4));
+        let q0 = w0 >> 8;
+        let q1 = ((w1 & 0xFFFF) << 8) | (w0 & 0xFF);
+        let q2 = w1 >> 16;
+        let a = scale[0].mul_add(q0 as f32, bias[0]);
+        let bb = scale[1].mul_add(q1 as f32, bias[1]);
+        let c = scale[2].mul_add(q2 as f32, bias[2]);
+        let pos = match swizzle {
+            0 => [c, bb, a],
+            1 => [bb, c, a],
+            _ => [a, bb, c],
+        };
+        if i == 0 {
+            first_pos = pos;
+        }
+        stage.extend_from_slice(&pos[0].to_le_bytes());
+        stage.extend_from_slice(&pos[1].to_le_bytes());
+        stage.extend_from_slice(&pos[2].to_le_bytes());
+    }
+    Some(Some((stage_off, bias, scale, swizzle, first_pos)))
+}
+
+fn decode_rockstar_quant24_vb_mapped(
     vb_va: u64,
     vcount: u32,
     stride: u64,
@@ -2311,32 +2562,9 @@ impl HwRtManager {
                                     };
                                     let scanned_max = if let Some(m) = cached_max {
                                         Some(m)
-                                    } else if title_readable(index_buffer, ibytes) {
-                                        let m: u32 = if ifmt == DXGI_FORMAT_R16_UINT {
-                                            // SAFETY: `title_readable` verified `ibytes`.
-                                            unsafe {
-                                                std::slice::from_raw_parts(
-                                                    index_buffer as *const u16,
-                                                    icount as usize,
-                                                )
-                                            }
-                                            .iter()
-                                            .copied()
-                                            .max()
-                                            .map_or(0, u32::from)
-                                        } else {
-                                            // SAFETY: `title_readable` verified `ibytes`.
-                                            unsafe {
-                                                std::slice::from_raw_parts(
-                                                    index_buffer as *const u32,
-                                                    icount as usize,
-                                                )
-                                            }
-                                            .iter()
-                                            .copied()
-                                            .max()
-                                            .unwrap_or(0)
-                                        };
+                                    } else if let Some(m) =
+                                        max_index(index_buffer, ibytes, icount, ifmt == DXGI_FORMAT_R16_UINT)
+                                    {
                                         if !b.is_rehydrate {
                                             self.validated_ibs
                                                 .write()
@@ -2395,13 +2623,9 @@ impl HwRtManager {
                                 let tx = sh.gpu(transform3x4);
                                 if tx.is_multiple_of(16) {
                                     (tx, false)
-                                } else if title_readable(transform3x4, 48) {
+                                } else if let Some(tx) = transform_bytes(transform3x4) {
                                     let tx_off = align_stage(&mut stage);
-                                    // SAFETY: `title_readable(transform3x4, 48)` verified.
-                                    let slice = unsafe {
-                                        std::slice::from_raw_parts(transform3x4 as *const u8, 48)
-                                    };
-                                    stage.extend_from_slice(slice);
+                                    stage.extend_from_slice(&tx);
                                     (tx_off, true)
                                 } else {
                                     (0, false)
@@ -2821,6 +3045,8 @@ impl HwRtManager {
                     tlas_misses = STATS[7].load(Ordering::Relaxed),
                     q24_vbs = STATS[8].load(Ordering::Relaxed),
                     meshlet_ibs = STATS[9].load(Ordering::Relaxed),
+                    reads_copied = SOFT_READ_STATS[0].load(Ordering::Relaxed),
+                    reads_in_place = SOFT_READ_STATS[1].load(Ordering::Relaxed),
                     remap_matched,
                     remap_missed,
                     first_missed_blas = format_args!("{first_missed_blas:#x}"),
@@ -3381,6 +3607,69 @@ mod tests {
     use windows::Win32::Graphics::Direct3D::Dxc::*;
     use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
     use windows::core::{GUID, HRESULT as WinHr, PCWSTR};
+
+    /// The decodes from copies (`LONGROAD_HW_RT_SOFT_READS`) give what the
+    /// decodes in place give, byte for byte (after Darner fa0b1fc's test).
+    #[test]
+    fn decodes_from_copies_match_those_in_place() {
+        // A meshlet index buffer: header, 3 meshlets, 40 packed triangles
+        // (one naming a meshlet past the count, one an index past the
+        // vertex count), then the vertex indices.
+        let (meshlets, tris) = (3u32, 40u32);
+        let mut ib: Vec<u32> = vec![meshlets, tris, 0];
+        for m in 0..meshlets {
+            let base = m * 20;
+            ib.extend_from_slice(&[0, base & 0xFFFF, 0, 0]);
+        }
+        for t in 0..tris {
+            let meshlet = if t == 7 { 9 } else { t % meshlets };
+            let (a, b, c) = (t % 20, (t + 3) % 20, (t * 7) % 20);
+            ib.push(a | (b << 7) | (c << 14) | (meshlet << 21));
+        }
+        let mut vi: Vec<u16> = (0..80u16).map(|i| (i * 37) % 300).collect();
+        vi[25] = 5000;
+        let mut bytes: Vec<u8> = ib.iter().flat_map(|w| w.to_le_bytes()).collect();
+        bytes.extend(vi.iter().flat_map(|v| v.to_le_bytes()));
+        let va = bytes.as_ptr() as u64;
+        for flip in [false, true] {
+            let (mut a, mut b) = (vec![1u8; 3], vec![1u8; 3]);
+            let ra = decode_rockstar_meshlet_ib_mapped(va, tris * 3, 300, flip, &mut a);
+            let rb = decode_rockstar_meshlet_ib_read(va, tris * 3, 300, flip, &mut b).expect("readable");
+            assert_eq!(ra, rb);
+            assert!(ra.is_some());
+            assert_eq!(a, b);
+        }
+        // Quant24 vertices: a 32-byte header, then 50 vertices of 12 bytes.
+        let mut vb: Vec<u8> = Vec::new();
+        for f in [1.5f32, -2.0, 0.25] {
+            vb.extend_from_slice(&f.to_le_bytes());
+        }
+        vb.extend_from_slice(&1u32.to_le_bytes());
+        for f in [0.001f32, 0.002, 0.5] {
+            vb.extend_from_slice(&f.to_le_bytes());
+        }
+        vb.extend_from_slice(&0u32.to_le_bytes());
+        for i in 0..50u32 {
+            vb.extend_from_slice(&i.wrapping_mul(2_654_435_761).to_le_bytes());
+            vb.extend_from_slice(&i.wrapping_mul(40_503).to_le_bytes());
+            vb.extend_from_slice(&0xAAu32.to_le_bytes());
+        }
+        let va = vb.as_ptr() as u64 + 0x20;
+        let (mut a, mut b) = (Vec::new(), Vec::new());
+        let ra = decode_rockstar_quant24_vb_mapped(va, 50, 12, &mut a);
+        let rb = decode_rockstar_quant24_vb_read(va, 50, 12, &mut b).expect("readable");
+        assert_eq!(ra.map(|r| r.0), rb.map(|r| r.0));
+        assert!(ra.is_some());
+        assert_eq!(a, b);
+        // Plain indices and a transform, by copies (on unless switched off).
+        let idx16: Vec<u16> = vec![3, 900, 17, 2];
+        let idx32: Vec<u32> = vec![70_000, 5, 123_456, 9];
+        assert_eq!(max_index(idx16.as_ptr() as u64, 8, 4, true), Some(900));
+        assert_eq!(max_index(idx32.as_ptr() as u64, 16, 4, false), Some(123_456));
+        assert_eq!(max_index(idx16.as_ptr() as u64, 8, 3, true), Some(900));
+        let tx: Vec<u8> = (0..48u8).collect();
+        assert_eq!(transform_bytes(tx.as_ptr() as u64).map(|t| t.to_vec()), Some(tx.clone()));
+    }
 
     fn dxc_compile_and_disasm(source: &str, entry: &str, profile: &str) -> (Vec<u8>, String) {
         type Create = unsafe extern "system" fn(

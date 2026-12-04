@@ -2523,25 +2523,25 @@ mod title_memory_tests {
         // The runtime's views of the first two blocks answer for them.
         for block in 0..2 {
             crate::title_memory_view(at + block * BLOCK, BLOCK, 9, 0);
-    /// Only the pair the title's aliased views have is copied from texture to texture: a
-    /// 32-bit integer texture read as R9G9B9E5. Any other pair keeps its buffer.
-    #[test]
-    fn only_r32_integers_read_as_shared_exponent_are_copied_directly() {
-        assert!(direct_pair(42, 67));
-        assert!(direct_pair(43, 67));
-        // (the other way round, the same format, a float written, another 32-bit format read)
-        assert!(!direct_pair(67, 42));
-        assert!(!direct_pair(42, 42));
-        assert!(!direct_pair(41, 67));
-        assert!(!direct_pair(42, 28));
-    }
-
         }
         assert!(there(2 * BLOCK));
         assert!(!there(3 * BLOCK));
         crate::inplace::views_gone(at, 4 * BLOCK);
         // SAFETY: our reservation, released whole.
         unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
+    }
+
+    /// Only the pair the title's aliased views have is copied from texture to texture: a
+    /// 32-bit integer texture read as R9G9B9E5. Any other pair keeps its buffer.
+    #[test]
+    fn only_r32_integers_read_as_shared_exponent_are_copied_directly() {
+        assert!(super::direct_pair(42, 67));
+        assert!(super::direct_pair(43, 67));
+        // (the other way round, the same format, a float written, another 32-bit format read)
+        assert!(!super::direct_pair(67, 42));
+        assert!(!super::direct_pair(42, 42));
+        assert!(!super::direct_pair(41, 67));
+        assert!(!super::direct_pair(42, 28));
     }
 
     /// Title memory whose tail is reserved and not committed reads through
