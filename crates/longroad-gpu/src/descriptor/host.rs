@@ -4745,9 +4745,52 @@ pub(crate) fn buffer_copy_for(list: usize, view: &View) -> Option<(std::sync::Ar
     Some((view_home_with(shadow, address, len, view_elements(view)?, exact), address, len))
 }
 
-/// Whether [`buffer_copy_for`] remembers (`LONGROAD_COPY_MEMO=0`: not).
-fn copy_memo() -> bool {
+/// Whether [`buffer_copy_for`] remembers (`LONGROAD_COPY_MEMO=0`: not); also
+/// [`find_in_list`], [`exact_in_list`] and `resource::texture_at`'s
+/// per-thread table.
+pub(crate) fn copy_memo() -> bool {
     crate::toggled!("LONGROAD_COPY_MEMO")
+}
+
+thread_local! {
+    /// The list whose draw this thread binds now (`draw::State::bind`), 0
+    /// outside: the list [`find_in_list`] remembers for.
+    static MEMO_LIST: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// While it lives, this thread binds a draw of list `list` ([`memo_scope`]).
+pub(crate) struct MemoScope(usize);
+
+impl Drop for MemoScope {
+    fn drop(&mut self) {
+        MEMO_LIST.set(self.0);
+    }
+}
+
+/// This thread binds a draw of list `list` (its address) until the scope
+/// returned is dropped.
+pub(crate) fn memo_scope(list: usize) -> MemoScope {
+    MemoScope(MEMO_LIST.replace(list))
+}
+
+/// [`crate::shadow::find`], from this thread's [`CopyMemo`] while it binds a
+/// draw of a list ([`memo_scope`]); as before elsewhere and with
+/// `LONGROAD_COPY_MEMO=0`.
+pub(crate) fn find_in_list(address: u64, len: u64) -> Option<std::sync::Arc<crate::shadow::Shadow>> {
+    let list = MEMO_LIST.get();
+    if list == 0 || !copy_memo() {
+        return crate::shadow::find(address, len);
+    }
+    remembered(list, false, address, len, crate::shadow::find)
+}
+
+/// [`crate::shadow::exact`] as [`find_in_list`] finds.
+fn exact_in_list(address: u64, len: u64) -> Option<std::sync::Arc<crate::shadow::Shadow>> {
+    let list = MEMO_LIST.get();
+    if list == 0 || !copy_memo() {
+        return crate::shadow::exact(address, len);
+    }
+    remembered(list, true, address, len, crate::shadow::exact)
 }
 
 /// A list-translating thread's answers of [`crate::shadow::find`] and
@@ -5059,14 +5102,14 @@ fn buffer_srv(
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
 ) -> Option<Kept> {
-    let mut shadow = crate::shadow::find(address, len)?;
+    let mut shadow = find_in_list(address, len)?;
     let mut offset = shadow.offset(address);
     let unit = element_size(&desc);
     // SAFETY: a buffer view's union member.
     let own = unsafe { &mut desc.Anonymous.Buffer };
     let start = address + own.FirstElement * unit;
     let kind = (own.StructureByteStride, own.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0, desc.Format.0 as u32);
-    let home = view_home(shadow.clone(), start, u64::from(own.NumElements) * unit, kind);
+    let home = view_home_with(shadow.clone(), start, u64::from(own.NumElements) * unit, kind, exact_in_list);
     if !std::sync::Arc::ptr_eq(&home, &shadow) {
         // Its own bytes: it begins where they do.
         (shadow, offset) = (home, 0);
@@ -5166,7 +5209,7 @@ fn buffer_uav(
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
 ) -> Option<Kept> {
-    let mut shadow = crate::shadow::find(address, len)?;
+    let mut shadow = find_in_list(address, len)?;
     let unit = {
         // SAFETY: a buffer view's union member.
         let b = unsafe { desc.Anonymous.Buffer };
@@ -5182,7 +5225,7 @@ fn buffer_uav(
     let own = unsafe { &mut desc.Anonymous.Buffer };
     let start = address + own.FirstElement * unit;
     let kind = (own.StructureByteStride, own.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0, desc.Format.0 as u32);
-    let home = view_home(shadow.clone(), start, u64::from(own.NumElements) * unit, kind);
+    let home = view_home_with(shadow.clone(), start, u64::from(own.NumElements) * unit, kind, exact_in_list);
     let mut address = address;
     if !std::sync::Arc::ptr_eq(&home, &shadow) {
         // Its own bytes: it begins where they do.
@@ -5441,7 +5484,7 @@ fn make_twinned(
     let device = &host.device;
     match view {
         &View::Constant(address, size) => {
-            let shadow = crate::shadow::find(address, u64::from(size))?;
+            let shadow = find_in_list(address, u64::from(size))?;
             let gpu = shadow.gpu(address);
             if gpu % 256 != 0 {
                 once!(

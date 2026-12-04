@@ -3776,8 +3776,40 @@ pub(crate) fn texture_held(resource: This) -> Option<(u32, crate::texture::Diges
 
 /// The resource for a texture placed at `address` with the resource
 /// description `desc` (as words), made on first use.
+///
+/// Asked for every placed texture's view of every draw, on all list
+/// threads, through one lock and a tree of 15-word keys (88 ms a second of
+/// the six, WPR wpr-st-1): with `LONGROAD_COPY_MEMO` (on unless =0) a thread
+/// keeps the answers it got, by the words asked with. [`PLACED_TEXTURES`]
+/// only ever gains textures, each for the run, so an answer stays true.
 #[cfg(windows)]
 pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
+    type Seen = std::collections::HashMap<(u64, [u32; 14]), usize, std::hash::BuildHasherDefault<crate::host::AddressHash>>;
+    thread_local! {
+        static SEEN: std::cell::RefCell<Seen> = std::cell::RefCell::new(Seen::default());
+    }
+    /// Answers a thread keeps at most (then it starts again).
+    const MOST: usize = 16384;
+    if !crate::descriptor::host::copy_memo() {
+        return texture_at_table(address, desc);
+    }
+    if let Some(r) = SEEN.with(|s| s.borrow().get(&(address, *desc)).copied()) {
+        return Some(r as This);
+    }
+    let r = texture_at_table(address, desc)?;
+    SEEN.with(|s| {
+        let mut s = s.borrow_mut();
+        if s.len() >= MOST {
+            s.clear();
+        }
+        s.insert((address, *desc), r as usize);
+    });
+    Some(r)
+}
+
+/// [`texture_at`] from the shared table.
+#[cfg(windows)]
+fn texture_at_table(address: u64, desc: &[u32; 14]) -> Option<This> {
     // Words 1 and 13 of the description are the filler of its layout
     // (after the dimension, and at the end): the title leaves there what
     // its stack held, and two views of one texture that differed only in
