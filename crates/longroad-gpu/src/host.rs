@@ -10892,6 +10892,7 @@ impl Meter {
         crate::shadow::exact_line(frames);
         crate::descriptor::host::copy_memo_line(frames);
         crate::descriptor::host::list_keeps_line(frames);
+        crate::descriptor::host::view_cache_line(frames);
         crate::pagewin::line(frames);
         crate::descriptor::sync_line(frames);
         late_line(frames);
