@@ -172,7 +172,7 @@ pub(crate) struct HostHeap {
     /// A lock for each slot: one for the heap was what the recording threads
     /// waited for most (5.6 % of their time, profile waits-1: each descriptor
     /// made for a draw takes it, and lets go of what the slot held under it).
-    kept: Box<[Mutex<Option<ID3D12Resource>>]>,
+    kept: Box<[Mutex<Option<Hold>>]>,
     /// Each slot's resource as a raw pointer (0: none), written under the
     /// slot's lock with it: [`HostHeap::keep_ref`] finds a slot made again
     /// with what it holds without taking the lock.
@@ -3257,7 +3257,7 @@ impl HostHeap {
                 // (A lock to a slot: see `kept`.)
                 let raw = {
                     let r = slot.lock().unwrap_or_else(|e| e.into_inner());
-                    windows::core::Interface::as_raw(r.as_ref()?) as usize
+                    r.as_ref()?.raw()
                 };
                 raws.contains(&raw).then(|| {
                     let i = i as u32;
@@ -3287,7 +3287,7 @@ impl HostHeap {
                 // (A lock to a slot: see `kept`.)
                 let raw = {
                     let r = slot.lock().unwrap_or_else(|e| e.into_inner());
-                    windows::core::Interface::as_raw(r.as_ref()?) as usize
+                    r.as_ref()?.raw()
                 };
                 raws.contains(&raw).then(|| {
                     let i = i as u32;
@@ -3717,6 +3717,7 @@ impl HostHeap {
                         ready: (0, 0, false),
                         tabled: None,
                     };
+                    let kept = kept.map(std::sync::Arc::new);
                     new.insert(ListView { view, at, twin, stride_word, kept, listed })
                 }
             };
@@ -3728,7 +3729,11 @@ impl HostHeap {
                 self.clear_twin(index);
             }
             self.write_stride(index, made.stride_word);
-            self.keep_ref(index, made.kept.as_ref());
+            if slot_shared() {
+                self.keep_shared(index, made.kept.as_ref());
+            } else {
+                self.keep_ref(index, made.kept.as_deref());
+            }
             Some(made.listed)
         })
     }
@@ -3796,20 +3801,20 @@ impl HostHeap {
         let old = {
             use windows::core::Interface;
             let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
+            let raw = resource.as_ref().map_or(0, |r| Interface::as_raw(r) as usize);
             // The same again: nothing to retire.
-            if slot.as_ref().map(Interface::as_raw) == resource.as_ref().map(Interface::as_raw) {
+            if slot.as_ref().map_or(0, Hold::raw) == raw {
                 return;
             }
-            let raw = resource.as_ref().map_or(0, |r| Interface::as_raw(r) as usize);
             if let Some(hint) = self.kept_raw.get(index as usize) {
                 hint.store(raw, std::sync::atomic::Ordering::Release);
             }
-            std::mem::replace(&mut *slot, resource)
+            std::mem::replace(&mut *slot, resource.map(Hold::Own))
         };
         // A running submission may still read the old resource through
         // this slot.
         if let Some(old) = old {
-            crate::host::retire_resource(old);
+            old.retire();
         }
     }
 
@@ -3832,6 +3837,26 @@ impl HostHeap {
     fn keep_ref(&self, index: u32, resource: Option<&ID3D12Resource>) {
         use windows::core::Interface;
         let raw = resource.map_or(0, |r| Interface::as_raw(r) as usize);
+        self.hold(index, raw, || resource.cloned().map(Hold::Own));
+    }
+
+    /// [`HostHeap::keep_ref`] for a resource a list-translating thread's view
+    /// holds ([`ListView`]): the slot holds the view's reference, not one of
+    /// its own (`LONGROAD_SLOT_SHARED=1`; off unless set). Cloning it adds to
+    /// a count only this thread's slots and views touch, where an AddRef
+    /// adds to the resource's own, which all six threads' slots of the same
+    /// texture write (2026-12-04, WPR wpr-st-1: the AddRefs from
+    /// `make_listed`'s slots, 187 ms a second of the six threads, against
+    /// ~20 for the views themselves).
+    fn keep_shared(&self, index: u32, resource: Option<&std::sync::Arc<ID3D12Resource>>) {
+        use windows::core::Interface;
+        let raw = resource.map_or(0, |r| Interface::as_raw(&**r) as usize);
+        self.hold(index, raw, || resource.cloned().map(Hold::Shared));
+    }
+
+    /// Slot `index` now holds what `made` makes, whose raw pointer is `raw`
+    /// (0: nothing): unless it holds that already ([`HostHeap::keep_ref`]).
+    fn hold(&self, index: u32, raw: usize, made: impl FnOnce() -> Option<Hold>) {
         let Some(hint) = self.kept_raw.get(index as usize) else {
             return;
         };
@@ -3843,22 +3868,22 @@ impl HostHeap {
         };
         let old = {
             let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
-            if slot.as_ref().map(Interface::as_raw) == resource.map(Interface::as_raw) {
+            if slot.as_ref().map_or(0, Hold::raw) == raw {
                 return;
             }
             hint.store(raw, std::sync::atomic::Ordering::Release);
-            std::mem::replace(&mut *slot, resource.cloned())
+            std::mem::replace(&mut *slot, made())
         };
         // A running submission may still read the old resource through
         // this slot.
         if let Some(old) = old {
-            crate::host::retire_resource(old);
+            old.retire();
         }
     }
 
     /// What slot `index` views.
     fn kept_in(&self, index: u32) -> Option<ID3D12Resource> {
-        self.kept.get(index as usize)?.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        self.kept.get(index as usize)?.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|h| h.resource().clone())
     }
 
     /// Makes slot `index` (a dynamic one) a raw buffer view of `len` bytes
@@ -4703,6 +4728,42 @@ fn unordered_range(base: u64, words: &[u32; 10]) -> Option<(u64, u64)> {
 
 /// The host resource a slot made by [`make`] views, if any.
 type Kept = Option<ID3D12Resource>;
+
+/// What a slot holds to keep what it views alive ([`HostHeap::kept`]): a
+/// reference of its own, or a list-translating thread's view's
+/// ([`HostHeap::keep_shared`]).
+pub(crate) enum Hold {
+    Own(ID3D12Resource),
+    Shared(std::sync::Arc<ID3D12Resource>),
+}
+
+impl Hold {
+    fn resource(&self) -> &ID3D12Resource {
+        match self {
+            Hold::Own(r) => r,
+            Hold::Shared(r) => r,
+        }
+    }
+
+    fn raw(&self) -> usize {
+        windows::core::Interface::as_raw(self.resource()) as usize
+    }
+
+    /// Let go once the submissions running now have finished.
+    fn retire(self) {
+        match self {
+            Hold::Own(r) => crate::host::retire_resource(r),
+            Hold::Shared(r) => crate::host::retire_shared(r),
+        }
+    }
+}
+
+/// Whether slots made from a thread's views hold the views' references
+/// ([`HostHeap::keep_shared`]): `LONGROAD_SLOT_SHARED=1`.
+fn slot_shared() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LONGROAD_SLOT_SHARED").is_some_and(|v| v == "1"))
+}
 
 /// A structured buffer view (`first`, `count` elements of `stride` bytes,
 /// `offset` bytes into its host copy) as a raw view of the same bytes:
@@ -7332,7 +7393,9 @@ struct ListView {
     at: u32,
     twin: bool,
     stride_word: u32,
-    kept: Kept,
+    /// Shared with the slots made from it when `LONGROAD_SLOT_SHARED=1`
+    /// ([`HostHeap::keep_shared`]).
+    kept: Option<std::sync::Arc<ID3D12Resource>>,
     listed: Listed,
 }
 

@@ -93,6 +93,9 @@ enum Retired {
     Any(Box<dyn std::any::Any>),
     /// What a descriptor slot showed: 20,000 a frame, without a box each.
     Resource(ID3D12Resource),
+    /// The same, held by way of a list-translating thread's view of it
+    /// (`crate::descriptor::host::Hold::Shared`).
+    Shared(std::sync::Arc<ID3D12Resource>),
 }
 // SAFETY: what is retired is D3D12 objects (free-threaded) and the
 // reference-counted wrappers holding them, dropped once.
@@ -512,6 +515,20 @@ pub(crate) fn retire_resource(object: ID3D12Resource) {
         return;
     }
     retire_later(started, Retired::Resource(object));
+}
+
+/// [`retire_resource`] for a resource a slot held by way of a thread's view
+/// of it (`crate::descriptor::host::Hold::Shared`): dropping it last lets the
+/// resource go.
+pub(crate) fn retire_shared(object: std::sync::Arc<ID3D12Resource>) {
+    let queued = crate::queue::queued();
+    let started = STARTED.load(Ordering::Acquire) + queued;
+    if bury_lag() == 0 && started <= FINISHED.load(Ordering::Acquire) {
+        RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
+        drop(object);
+        return;
+    }
+    retire_later(started, Retired::Shared(object));
 }
 
 /// Puts a retired object in [`RETIRED`]: by way of a batch of this thread's own (`LONGROAD_RETIRE_BATCH`,
