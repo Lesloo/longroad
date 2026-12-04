@@ -289,10 +289,13 @@ if ($vramGb -gt 12.5) {
 }
 $cpuWhy = ''
 if ($dies -ge 2) {
-    # Our threads and the driver's on the die the game uses least, with 6 list translators (after KyleS98/
-    # VIctory-Neo's own-CPUs switch; measured on a Ryzen 9 5950X).
-    $set.LONGROAD_OTHER_LLC = '1'; $set.LONGROAD_THIN_THREADS = '6'
-    $cpuWhy = "$dies dies: longroad's threads on the second"
+    # Our threads and the driver's on the die the game uses least (after KyleS98/VIctory-Neo's own-CPUs switch), with
+    # 8 list translators where that die has 16 logical CPUs or more, else 6. Measured on a Ryzen 9 5950X, RT on, 4K
+    # DLSS Quality, standing (A B B A): 8 beat 6 at every view, 27.3-27.6 fps against 25.0-26.1 at the railing and
+    # +13 % in the yard, with the card waiting on the lists 1.6-2.7 ms a frame against 4.5-5.9; 10 was no better.
+    $perDie = [int]([Environment]::ProcessorCount / $dies)
+    $set.LONGROAD_OTHER_LLC = '1'; $set.LONGROAD_THIN_THREADS = $(if ($perDie -ge 16) { '8' } else { '6' })
+    $cpuWhy = "$dies dies: longroad's threads on the second, $($set.LONGROAD_THIN_THREADS) list translators"
 } else {
     $cpuWhy = if ($dies -eq 1) { 'one die: threads left as they are' } else { 'layout unknown: threads left as they are' }
 }
