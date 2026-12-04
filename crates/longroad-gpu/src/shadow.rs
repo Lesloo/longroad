@@ -2478,6 +2478,32 @@ fn wc_no_back_min() -> u64 {
 /// were left on the card ([`wc_no_back`]), since the last frame-rate line.
 pub(crate) static WC_LEFT: AtomicU64 = AtomicU64::new(0);
 
+/// The smallest copy in the card's memory whose shader writes stay on the
+/// card whatever kind of memory the title asked for, in bytes
+/// (`LONGROAD_BIG_NO_BACK_MB`; unset or 0: none, the default; an experiment,
+/// 2026-12-04). [`wc_no_back`] for memory that is not write-combined: the
+/// title's 174 MB graphics heap (the transient pool, the per-frame arenas and
+/// the constant heaps) is cacheable, and comparing it after the lists and
+/// merging what came back took 8.7-13 ms a frame of the submitting thread
+/// (the overlay's COPY BACK, RT on, run lr-rt-1), the thread a frame waits
+/// for. V1CE's heap twin (`V1CE_HEAP_TWIN`, on in its play defaults) never
+/// copies that heap back: nothing on the title's CPU there reads what its
+/// shaders wrote (its risk 3), and its picture holds.
+///
+/// The risks of [`wc_no_back`] stand, and one more: the title's CPU reading
+/// cacheable memory shaders wrote (small results such as exposure live in
+/// small copies, which the size keeps out).
+fn big_no_back() -> u64 {
+    static MIN: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MIN.get_or_init(|| {
+        std::env::var("LONGROAD_BIG_NO_BACK_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0) << 20
+    })
+}
+
+/// Bytes shaders were declared to write in big copies and that were left on
+/// the card ([`big_no_back`]), since the last frame-rate line.
+pub(crate) static BIG_LEFT: AtomicU64 = AtomicU64::new(0);
+
 /// Whether a title buffer in write-combined memory gets one copy, in card
 /// memory the CPU maps (`D3D12_HEAP_TYPE_GPU_UPLOAD`: a resizable BAR, this
 /// PC's 4070 SUPER has a 16 GiB one) instead of two sides
@@ -3541,6 +3567,13 @@ impl Shadow {
         {
             self.written.store(true, Ordering::Relaxed);
             WC_LEFT.fetch_add(len.min(self.left(address)), Ordering::Relaxed);
+            return;
+        }
+        // Big copies, whatever the memory (`LONGROAD_BIG_NO_BACK_MB`): the same.
+        let big = big_no_back();
+        if big != 0 && self.card.is_some() && self.len >= big {
+            self.written.store(true, Ordering::Relaxed);
+            BIG_LEFT.fetch_add(len.min(self.left(address)), Ordering::Relaxed);
             return;
         }
         self.written.store(true, Ordering::Relaxed);

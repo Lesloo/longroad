@@ -10838,11 +10838,13 @@ impl Meter {
         {
             let [passes, pieces, compares] = [0, 1, 2].map(|i| CARD_PASSES[i].swap(0, Ordering::Relaxed) as f64 / frames);
             let wc_left = crate::shadow::WC_LEFT.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;
-            if passes + compares + wc_left > 0.0 {
+            let big_left = crate::shadow::BIG_LEFT.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;
+            if passes + compares + wc_left + big_left > 0.0 {
                 tracing::info!(
                     "our passes over copies in the card's memory per frame: {passes:.0} hash passes over {pieces:.0} pieces after \
                      ranges were sent up (LONGROAD_CARD_REHASH_RUNS=1 joins them: now {}), {compares:.0} compare passes; \
-                     {wc_left:.1} MB declared written in write-combined memory left on the card (LONGROAD_WC_NO_BACK)",
+                     {wc_left:.1} MB declared written in write-combined memory left on the card (LONGROAD_WC_NO_BACK), \
+                     {big_left:.1} MB in big copies (LONGROAD_BIG_NO_BACK_MB)",
                     if rehash_runs() { "on" } else { "off" }
                 );
             }

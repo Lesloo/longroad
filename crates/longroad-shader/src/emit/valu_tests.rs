@@ -3254,3 +3254,5 @@ fn pixel_wqm_andn2_detects_helper_lanes_on_gpu() {
         "silhouette quad (0,2) must report 1..3 helper lanes via s_wqm+s_andn2: {pixels:?}"
     );
 }
+
+mod cost_checks;
