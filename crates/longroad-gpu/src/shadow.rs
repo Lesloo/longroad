@@ -3475,6 +3475,13 @@ impl Shadow {
     /// Brings `len` bytes at `address` up to date when `list` is submitted,
     /// and keeps the copy alive until the list is reset.
     pub(crate) fn refresh(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
+        // Placed in the graphics heap's twin (`crate::heap_twin`): brought up
+        // to date before each submission, whole. (The twin's heap lives as
+        // long as the title; the copy itself is kept by its title buffer or
+        // window.)
+        if self.place.is_some() && crate::heap_twin::contains(self.start, self.len) {
+            return;
+        }
         let len = len.min(self.start + self.len - address);
         list.defer_refresh(self, address as usize, len as usize);
     }

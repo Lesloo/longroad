@@ -61,6 +61,23 @@ mod inplace;
 #[cfg(windows)]
 mod port;
 #[cfg(windows)]
+mod heap_twin;
+
+/// With `LONGROAD_HEAP_TWIN=1`: the allocation type and size of the
+/// reservation `xmem` makes private memory (`None`: the heap is reserved as
+/// always; `heap_twin`).
+#[cfg(windows)]
+pub fn heap_twin_wanted() -> Option<(u32, usize)> {
+    heap_twin::wanted().map(|l| (l.kind, l.total))
+}
+
+/// The title's graphics heap is private memory the kernel watches at
+/// `[at, at + len)` (`xmem`, [`heap_twin_wanted`]): its twin is made.
+#[cfg(windows)]
+pub fn title_heap_private(at: usize, len: usize) {
+    heap_twin::heap_private(at, len);
+}
+#[cfg(windows)]
 mod land;
 pub mod list;
 pub mod object;
