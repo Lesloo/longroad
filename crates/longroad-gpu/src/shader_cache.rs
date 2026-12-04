@@ -96,6 +96,8 @@ fn build() -> [u8; 32] {
             // (longroad-shader emit/mod.rs `loops_wave`, lower.rs `first_thread_init`).
             "LONGROAD_LOOPS_WAVE",
             "LONGROAD_LDS_FIRST_INIT",
+            // M0-indexed waterfall loops run once for every lane (longroad-shader resource.rs, from Darner de329bf).
+            "LONGROAD_MOVREL_WATERFALL",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');
