@@ -5976,6 +5976,12 @@ pub(crate) fn tables_changed() -> (u64, u64) {
     (BUFFERS_CHANGED.load(Ordering::SeqCst), LOOSE_CHANGED.load(Ordering::SeqCst))
 }
 
+/// For tests: a change to the table of windows, as a window made would count.
+#[cfg(test)]
+pub(crate) fn tables_change_for_test() {
+    LOOSE_CHANGED.fetch_add(1, Ordering::SeqCst);
+}
+
 /// DEBUG (`LONGROAD_WINDOW_ZEROS=1`; a thread of its own, every 30 s): of the
 /// windows whose one buffer lies in the PC's memory (no card side, not
 /// mapped on the card, not in place), the bytes of the 64 KiB tiles that

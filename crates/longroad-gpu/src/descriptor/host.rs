@@ -7755,3 +7755,69 @@ mod bake_flip_tests {
         assert!(take_pending_list_flip(id2).is_none(), "dropping uncalled closure cleans up entry");
     }
 }
+
+#[cfg(test)]
+mod copy_memo_tests {
+    use super::remembered;
+    use crate::shadow::{tables_change_for_test, tables_changed, Shadow};
+    use std::cell::Cell;
+    use std::sync::Arc;
+
+    thread_local! {
+        static ANSWER: std::cell::RefCell<Option<Arc<Shadow>>> = const { std::cell::RefCell::new(None) };
+        static ASKED: Cell<u32> = const { Cell::new(0) };
+    }
+
+    /// The tables' ask, counted: always the one copy.
+    fn ask(_: u64, _: u64) -> Option<Arc<Shadow>> {
+        ASKED.set(ASKED.get() + 1);
+        ANSWER.with(|a| a.borrow().clone())
+    }
+
+    /// The same list's same ask is answered from memory; another list, a
+    /// change to the tables, or another ask goes to the tables again. (Other
+    /// tests may change the tables meanwhile: a round where they did is not
+    /// judged, and some round of many is not disturbed.)
+    #[test]
+    fn a_lists_memo_answers_again_until_the_list_or_the_tables_change() {
+        let data: &'static mut [u8] = Box::leak(vec![0u8; 0x1000].into_boxed_slice());
+        let copy = Shadow::unbacked(0x5_0000_0000, data.as_mut_ptr(), 0x1000, false);
+        // Never let go: it has no buffer to release.
+        std::mem::forget(copy.clone());
+        ANSWER.with(|a| *a.borrow_mut() = Some(copy.clone()));
+        let (address, len) = (0x5_0000_0040, 0x100);
+        let mut judged = 0;
+        for round in 0..200usize {
+            let list = 0x1000 + round * 16;
+            let before = tables_changed();
+            let n = ASKED.get();
+            let first = remembered(list, false, address, len, ask).expect("an answer");
+            let second = remembered(list, false, address, len, ask).expect("an answer");
+            let exact = remembered(list, true, address, len, ask).expect("an answer");
+            let other = remembered(list, false, address + 0x10, len, ask).expect("an answer");
+            let mid = ASKED.get();
+            let next_list = remembered(list + 8, false, address, len, ask).expect("an answer");
+            let after_list = ASKED.get();
+            tables_change_for_test();
+            let after_change = remembered(list + 8, false, address, len, ask).expect("an answer");
+            let last = ASKED.get();
+            for s in [&first, &second, &exact, &other, &next_list, &after_change] {
+                assert!(Arc::ptr_eq(s, &copy));
+            }
+            // The table change above is this test's own: judged if no one
+            // else changed the tables between `before` and it.
+            let mut expected = before;
+            expected.1 += 1;
+            if tables_changed() != expected {
+                continue;
+            }
+            judged += 1;
+            // A new list asks once; the same ask again is remembered; the
+            // copy of the view's own bytes and another range are asks of their own.
+            assert_eq!(mid - n, 3, "round {round}: first, exact and other asked, second remembered");
+            assert_eq!(after_list - mid, 1, "round {round}: another list asks again");
+            assert_eq!(last - after_list, 1, "round {round}: a change to the tables asks again");
+        }
+        assert!(judged > 0, "no round went undisturbed");
+    }
+}
