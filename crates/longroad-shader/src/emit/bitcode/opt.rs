@@ -26,6 +26,15 @@
 //!   with an effect stands between them (another thread's unsynchronised
 //!   store may fall between any two reads or before both: the title's code
 //!   cannot tell which).
+//! - [`LICM`]: an instruction in a loop without an effect, that cannot trap
+//!   and whose operands are all made before the loop, is made once before
+//!   the loop instead (in the block that enters it, or a new one on the edge
+//!   that does). Arithmetic moves from any block of the loop; a handle, an
+//!   input, a constant buffer row or a constant table read only from the
+//!   blocks every lane that enters the loop runs before anything could
+//!   discard it. Not on unless asked.
+//! - [`LICM_ROWS`]: with [`LICM`], a constant buffer row at a constant index
+//!   moves from a block of the loop that runs only for some rounds too.
 //!
 //! Which passes run is `emit::shader_opt()` (`LONGROAD_SHADER_OPT`), part of
 //! the translation and so of the shader cache's key.
@@ -60,14 +69,28 @@ pub const FIRST: u32 = 32;
 /// the yard's frame replayed turn by turn, dispatches and draws 18.47 -> 18.45
 /// ms (12 loops) and 18.23 -> 18.16 (5 loops): the driver joins the loads.
 pub const WIDE: u32 = 64;
+/// Loop-invariant instructions made once before their loop. From Darner's
+/// `LICM` (TrustNo1/Darner, GPL-3.0), on by default there and in V1CE's
+/// builds; here the calls it may move before a loop from blocks every lane
+/// entering the loop runs leave out size queries (as `key` does: an AMD compiler crash).
+pub const LICM: u32 = 128;
+/// With [`LICM`]: constant buffer rows at constant indices leave loops from
+/// blocks that run only for some rounds too (cafe's `DARNER_LICM_CBUF=1`,
+/// Darner de329bf, not in Darner's main: "2.8 ms of an RTX 2080 Ti's frame",
+/// the lighting's ray march reading 125 rows each step). A row read that
+/// way may be read where the title's code would not have read it; the row
+/// lies inside the buffer the handle binds (a constant buffer view of the
+/// title's range: past its end the card reads 0).
+pub const LICM_ROWS: u32 = 256;
 /// The passes over the module.
-pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS;
+pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | LICM | LICM_ROWS;
 /// Every pass.
 pub const ALL: u32 = MODULE | FIRST | WIDE;
 /// The passes that run when nothing says which: every one but [`WIDE`],
 /// which no card has shown a gain for yet (`LONGROAD_SHADER_OPT=127` asks
-/// for it).
-pub const DEFAULT: u32 = ALL & !WIDE;
+/// for it), and but [`LICM`] and [`LICM_ROWS`], not measured here yet
+/// (`191` asks for the first, `447` for both).
+pub const DEFAULT: u32 = ALL & !(WIDE | LICM | LICM_ROWS);
 
 /// What the instructions a module writes use, of the features a shader
 /// declares by flag (the validator's "flags must match usage").
@@ -111,6 +134,51 @@ struct Tree {
     children: Vec<Vec<usize>>,
     /// Per block: the reached blocks that branch to it, once per edge.
     preds: Vec<Vec<usize>>,
+    /// Per block: its immediate dominator (the entry's is itself, a block
+    /// not reached has `usize::MAX`).
+    idom: Vec<usize>,
+}
+
+/// Whether block `a` dominates block `b` in the dominator tree `idom`.
+fn dominates(idom: &[usize], a: usize, b: usize) -> bool {
+    if a >= idom.len() || b >= idom.len() || idom[a] == usize::MAX || idom[b] == usize::MAX {
+        return false;
+    }
+    let mut cur = b;
+    loop {
+        if cur == a {
+            return true;
+        }
+        if cur == 0 {
+            return false;
+        }
+        cur = idom[cur];
+    }
+}
+
+/// A loop: its header and its blocks (those that reach a back edge to the
+/// header without passing it).
+struct NaturalLoop {
+    header: usize,
+    in_loop: Vec<bool>,
+    size: usize,
+}
+
+/// A call with an effect that may take lanes away ([`Module::licm`]: what
+/// runs after it in a block does not run with every lane that entered the
+/// loop): anything but an output, a resource store or atomic, or a barrier.
+fn may_end_lanes(f: &Func) -> bool {
+    let name = f.name.strip_prefix("dx.op.").unwrap_or(&f.name);
+    !(name == "barrier"
+        || name.starts_with("storeOutput")
+        || name.starts_with("storeVertexOutput")
+        || name.starts_with("storePrimitiveOutput")
+        || matches!(name, "emitIndices" | "setMeshOutputCounts" | "emitStream" | "cutStream")
+        || name.starts_with("bufferStore")
+        || name.starts_with("rawBufferStore")
+        || name.starts_with("textureStore")
+        || name.starts_with("atomicBinOp")
+        || name.starts_with("atomicCompareExchange"))
 }
 
 /// The comparison that holds exactly when `p` does not (floats 0-15,
@@ -231,14 +299,21 @@ pub(super) fn effect(f: &Func) -> Effect {
 impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
     pub(crate) fn optimise(&mut self, passes: u32) {
-        if passes & (FOLD | REUSE | FACTS | LOADS) != 0 {
+        if passes & (FOLD | REUSE | FACTS | LOADS | LICM) != 0 {
             // Values merged in one round can make two joins the same in
-            // the next (a loop's registers that only go round), and a
-            // branch that goes one way leaves blocks with one way in.
+            // the next (a loop's registers that only go round), a branch
+            // that goes one way leaves blocks with one way in, and values
+            // made before a loop meet the same values made there already.
             for _ in 0..4 {
-                let mut changed = self.merge(passes);
+                let mut changed = false;
+                if passes & (FOLD | REUSE | FACTS | LOADS) != 0 {
+                    changed |= self.merge(passes);
+                }
                 if passes & FOLD != 0 {
                     changed |= self.prune();
+                }
+                if passes & LICM != 0 {
+                    changed |= self.licm(passes & LICM_ROWS != 0);
                 }
                 if !changed {
                     break;
@@ -350,6 +425,7 @@ impl Module {
             order,
             children,
             preds,
+            idom,
         }
     }
 
@@ -1005,6 +1081,311 @@ impl Module {
             }
         }
         true
+    }
+
+    /// Whether a `dx.op` call (its name without the prefix) computes its
+    /// result from its arguments alone, never touching a descriptor, a
+    /// resource, an input or memory, and gives a value for any bits (so it
+    /// may run where the title's code would not have run it).
+    fn speculatable_call(name: &str) -> bool {
+        let base = name.split('.').next().unwrap_or(name);
+        matches!(
+            base,
+            "unary"
+                | "unaryBits"
+                | "binary"
+                | "tertiary"
+                | "quaternary"
+                | "isSpecialFloat"
+                | "legacyF16ToF32"
+                | "legacyF32ToF16"
+                | "makeDouble"
+                | "splitDouble"
+                | "dot2"
+                | "dot3"
+                | "dot4"
+        )
+    }
+
+    /// [`LICM`]: whether instruction `i` of a loop may be made before the
+    /// loop. `guaranteed`: it runs in every round the loop is entered by, with
+    /// every lane that enters it (a block that every entry runs, before any
+    /// call that may take lanes away). `rows`: [`LICM_ROWS`].
+    fn can_hoist(&self, effects: &[Effect], i: u32, guaranteed: bool, rows: bool) -> bool {
+        match &self.insts[i as usize].op {
+            // A division by 0 has no value.
+            Op::Bin(Bin::UDiv | Bin::URem, _, d) => self.int_k(*d).is_some_and(|(_, k)| k != 0),
+            Op::Bin(Bin::SDiv, _, d) => self
+                .int_k(*d)
+                .is_some_and(|(bits, k)| k != 0 && signed(bits, k) != -1),
+            Op::Bin(..)
+            | Op::Cast(..)
+            | Op::Cmp(..)
+            | Op::Select(..)
+            | Op::Extract(..)
+            | Op::Gep(..) => true,
+            // A constant table's entry.
+            Op::Load(_) => guaranteed && self.class(effects, i) == Effect::Pure,
+            Op::Call(f, args) => {
+                if effects[*f as usize] != Effect::Pure {
+                    return false;
+                }
+                let name = self.funcs[*f as usize].name.as_str();
+                let name = name.strip_prefix("dx.op.").unwrap_or(name);
+                if name.starts_with("getDimensions") || name.starts_with("deriv") {
+                    return false;
+                }
+                guaranteed
+                    || Self::speculatable_call(name)
+                    || (rows
+                        && name.starts_with("cbufferLoadLegacy")
+                        && args.get(2).is_some_and(|&row| self.int_k(row).is_some()))
+            }
+            Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) | Op::Phi(_) => false,
+        }
+    }
+
+    /// Whether every operand of instruction `i` is made outside the loop
+    /// `in_loop`, in a block that dominates `target`.
+    fn operands_invariant(
+        &self,
+        i: u32,
+        in_loop: &[bool],
+        def_block: &[usize],
+        idom: &[usize],
+        target: usize,
+    ) -> bool {
+        let mut ok = true;
+        for_each_operand(&self.insts[i as usize].op, |v| {
+            if let V::Inst(op) = v {
+                let b = def_block[op as usize];
+                if b == usize::MAX || in_loop[b] || !dominates(idom, b, target) {
+                    ok = false;
+                }
+            }
+        });
+        ok
+    }
+
+    /// Puts a new block on the conditional edge `from -> header` (the one
+    /// way into loop `current` from outside), and returns it: the header's
+    /// joins take their value from it, and `tree` and the other loops'
+    /// blocks learn it.
+    fn split_preheader(
+        &mut self,
+        from: usize,
+        header: usize,
+        tree: &mut Tree,
+        loops: &mut [NaturalLoop],
+        current: usize,
+    ) -> usize {
+        let ph = self.new_block();
+        self.blocks[ph].term = Some(Term::Br(header));
+        match self.blocks[from].term {
+            Some(Term::CondBr(c, t, f)) => {
+                let t = if t == header { ph } else { t };
+                let f = if f == header { ph } else { f };
+                self.blocks[from].term = Some(Term::CondBr(c, t, f));
+            }
+            _ => unreachable!("a preheader split from a block that does not branch two ways"),
+        }
+        for n in 0..self.blocks[header].phis.len() {
+            let p = self.blocks[header].phis[n];
+            if let Op::Phi(incoming) = &mut self.insts[p as usize].op {
+                for (_, b) in incoming {
+                    if *b == from {
+                        *b = ph;
+                    }
+                }
+            }
+        }
+        tree.idom.push(from);
+        tree.idom[header] = ph;
+        tree.preds.push(vec![from]);
+        for p in &mut tree.preds[header] {
+            if *p == from {
+                *p = ph;
+            }
+        }
+        tree.children.push(vec![header]);
+        for c in &mut tree.children[from] {
+            if *c == header {
+                *c = ph;
+            }
+        }
+        if let Some(pos) = tree.order.iter().position(|&b| b == header) {
+            tree.order.insert(pos, ph);
+        }
+        for (k, lp) in loops.iter_mut().enumerate() {
+            let outer = k != current && lp.in_loop[from] && lp.in_loop[header];
+            lp.in_loop.push(outer);
+            if outer {
+                lp.size += 1;
+            }
+        }
+        ph
+    }
+
+    /// [`LICM`]: makes the loop-invariant instructions [`Self::can_hoist`]
+    /// allows once before their loop (innermost loops first). Returns
+    /// whether anything moved.
+    fn licm(&mut self, rows: bool) -> bool {
+        if self.blocks.is_empty() {
+            return false;
+        }
+        let effects = self.effects();
+        let mut tree = self.dominator_tree();
+        // Back edges (to a block that dominates the one branching), by header.
+        let mut latches: HashMap<usize, Vec<usize>> = HashMap::new();
+        for &b in &tree.order {
+            for &s in successors(self.blocks[b].term).iter() {
+                if dominates(&tree.idom, s, b) {
+                    latches.entry(s).or_default().push(b);
+                }
+            }
+        }
+        if latches.is_empty() {
+            return false;
+        }
+        let n_blocks = self.blocks.len();
+        let mut loops: Vec<NaturalLoop> = Vec::with_capacity(latches.len());
+        for (header, from) in latches {
+            if header == 0 {
+                continue;
+            }
+            let mut in_loop = vec![false; n_blocks];
+            in_loop[header] = true;
+            let mut work = Vec::new();
+            for latch in from {
+                if !in_loop[latch] {
+                    in_loop[latch] = true;
+                    work.push(latch);
+                }
+            }
+            while let Some(b) = work.pop() {
+                for &p in &tree.preds[b] {
+                    if !in_loop[p] {
+                        in_loop[p] = true;
+                        work.push(p);
+                    }
+                }
+            }
+            let size = in_loop.iter().filter(|&&x| x).count();
+            loops.push(NaturalLoop {
+                header,
+                in_loop,
+                size,
+            });
+        }
+        // Innermost first, and in one order whatever the map's.
+        loops.sort_by_key(|l| (l.size, l.header));
+
+        let mut def_block = vec![usize::MAX; self.insts.len()];
+        for &b in &tree.order {
+            for &i in self.blocks[b].phis.iter().chain(&self.blocks[b].body) {
+                def_block[i as usize] = b;
+            }
+        }
+
+        let mut changed = false;
+        for current in 0..loops.len() {
+            let header = loops[current].header;
+            let outside: Vec<usize> = tree.preds[header]
+                .iter()
+                .copied()
+                .filter(|&p| !loops[current].in_loop[p])
+                .collect();
+            let [from] = outside[..] else { continue };
+            let mut preheader = match self.blocks[from].term {
+                Some(Term::Br(t)) if t == header => Some(from),
+                Some(Term::CondBr(_, t, f)) if (t == header) != (f == header) => None,
+                _ => continue,
+            };
+            // The blocks every entry runs with every lane that entered: the
+            // header, and on from it the blocks with one way in and out,
+            // up to a call that may take lanes away.
+            let mut guaranteed_blocks = vec![false; self.blocks.len()];
+            let mut cur = header;
+            loop {
+                if guaranteed_blocks[cur] {
+                    break;
+                }
+                guaranteed_blocks[cur] = true;
+                let ends = self.blocks[cur].body.iter().any(|&j| {
+                    matches!(self.insts[j as usize].op, Op::Call(f, _)
+                        if effects[f as usize] == Effect::Writes
+                            && may_end_lanes(&self.funcs[f as usize]))
+                });
+                if ends {
+                    break;
+                }
+                match self.blocks[cur].term {
+                    Some(Term::Br(next))
+                        if loops[current].in_loop[next]
+                            && next != header
+                            && tree.preds[next].len() == 1
+                            && tree.preds[next][0] == cur =>
+                    {
+                        cur = next;
+                    }
+                    _ => break,
+                }
+            }
+            let loop_blocks: Vec<usize> = tree
+                .order
+                .iter()
+                .copied()
+                .filter(|&b| loops[current].in_loop[b])
+                .collect();
+            loop {
+                let mut moved = false;
+                for &b in &loop_blocks {
+                    let mut guaranteed = guaranteed_blocks[b];
+                    let body = std::mem::take(&mut self.blocks[b].body);
+                    let mut kept = Vec::with_capacity(body.len());
+                    for i in body {
+                        if let Op::Call(f, _) = self.insts[i as usize].op
+                            && effects[f as usize] == Effect::Writes
+                            && may_end_lanes(&self.funcs[f as usize])
+                        {
+                            guaranteed = false;
+                        }
+                        let target = preheader.unwrap_or(from);
+                        if self.can_hoist(&effects, i, guaranteed, rows)
+                            && self.operands_invariant(
+                                i,
+                                &loops[current].in_loop,
+                                &def_block,
+                                &tree.idom,
+                                target,
+                            )
+                        {
+                            let ph = match preheader {
+                                Some(ph) => ph,
+                                None => {
+                                    let ph = self.split_preheader(
+                                        from, header, &mut tree, &mut loops, current,
+                                    );
+                                    preheader = Some(ph);
+                                    ph
+                                }
+                            };
+                            self.blocks[ph].body.push(i);
+                            def_block[i as usize] = ph;
+                            moved = true;
+                            changed = true;
+                        } else {
+                            kept.push(i);
+                        }
+                    }
+                    self.blocks[b].body = kept;
+                }
+                if !moved {
+                    break;
+                }
+            }
+        }
+        changed
     }
 
     /// Whether instruction `i` must stay whatever reads it.
@@ -2220,6 +2601,8 @@ mod tests {
                 LOADS,
                 FOLD | FACTS,
                 FOLD | REUSE | DEAD,
+                LICM,
+                LICM | LICM_ROWS | FOLD | REUSE,
                 ALL,
             ] {
                 let mut m = random_program(seed);
@@ -2236,5 +2619,294 @@ mod tests {
         }
         // The programs are of the wasteful kind: the passes find work.
         assert!(removed > 4000, "{removed} instructions removed");
+    }
+
+    fn inst_id(v: V) -> u32 {
+        match v {
+            V::Inst(i) => i,
+            _ => panic!("expected an instruction, got {v:?}"),
+        }
+    }
+
+    #[test]
+    fn licm_is_asked_for_and_keeps_the_default_key() {
+        assert_eq!(DEFAULT, 63, "the default passes, and so the shader cache's key, as before");
+        assert_eq!(ALL & LICM, LICM);
+        assert_eq!(ALL & LICM_ROWS, LICM_ROWS);
+        assert_eq!(MODULE & (LICM | LICM_ROWS), LICM | LICM_ROWS);
+    }
+
+    #[test]
+    fn licm_moves_invariants_out_through_a_new_block_on_a_conditional_entry() {
+        // A loop entered by a two-way branch: what it makes of values from
+        // before it alone (a chain of them, a division by a constant, an input
+        // row) is made in a new block on the edge into it; a division by a
+        // value that may be 0 or by -1, a buffer read and a lane read stay.
+        let mut k = kit();
+        let i32t = k.m.int(32);
+        let fty = k.m.func_ty(i32t, vec![i32t, i32t]);
+        let inp = k.m.function("dx.op.loadInput.i32", fty, Some(Attr::ReadNone), false);
+        let cb = k.m.function("dx.op.cbufferLoadLegacy.i32", fty, Some(Attr::ReadOnly), false);
+        let wave = k.m.function("dx.op.waveReadLaneFirst.i32", fty, Some(Attr::NoUnwind), false);
+        let (k0, k1, k3, k7, km1) = (k.m.i32(0), k.m.i32(1), k.m.i32(3), k.m.i32(7), k.m.i32(u32::MAX));
+        let n = k.m.call(k.b, inp, vec![k0, k0]);
+        let a = k.m.call(k.b, inp, vec![k1, k0]);
+        let d = k.m.call(k.b, inp, vec![k1, k1]);
+        let enter = k.m.cmp(k.b, pred::IUGT, n, k0);
+        let (head, exit) = (k.m.new_block(), k.m.new_block());
+        k.m.terminate(k.b, Term::CondBr(enter, head, exit));
+        let idx = k.m.phi(head, i32t);
+        let acc = k.m.phi(head, i32t);
+        let inv1 = k.m.bin(head, Bin::Mul, a, k3);
+        let inv2 = k.m.bin(head, Bin::Add, inv1, k7);
+        let div = k.m.bin(head, Bin::UDiv, inv2, k3);
+        let row = k.m.call(head, cb, vec![k0, k1]);
+        let by_d = k.m.bin(head, Bin::UDiv, a, d);
+        let by_m1 = k.m.bin(head, Bin::SDiv, a, km1);
+        let read = k.m.call(head, k.reads, vec![k0, k1]);
+        let lane = k.m.call(head, wave, vec![a, k1]);
+        let t0 = k.m.bin(head, Bin::Add, acc, div);
+        let t1 = k.m.bin(head, Bin::Add, t0, row);
+        let t2 = k.m.bin(head, Bin::Add, t1, read);
+        let t3 = k.m.bin(head, Bin::Add, t2, lane);
+        let t4 = k.m.bin(head, Bin::Xor, t3, by_d);
+        let next_acc = k.m.bin(head, Bin::Xor, t4, by_m1);
+        let next = k.m.bin(head, Bin::Add, idx, k1);
+        let more = k.m.cmp(head, pred::IULT, next, n);
+        k.m.terminate(head, Term::CondBr(more, head, exit));
+        k.m.set_phi(idx, vec![(k0, k.b), (next, head)]);
+        k.m.set_phi(acc, vec![(k0, k.b), (next_acc, head)]);
+        let out = k.m.phi(exit, i32t);
+        k.m.set_phi(out, vec![(k0, k.b), (next_acc, head)]);
+        k.m.call(exit, k.writes, vec![k0, out]);
+        k.m.terminate(exit, Term::Ret);
+        let entry = k.b;
+        let mut m = k.m;
+        m.optimise(LICM);
+        let Some(Term::CondBr(_, ph, _)) = m.blocks[entry].term else {
+            panic!("the entry still branches two ways");
+        };
+        assert_ne!(ph, head, "a new block on the edge into the loop");
+        assert!(matches!(m.blocks[ph].term, Some(Term::Br(h)) if h == head));
+        for v in [inv1, inv2, div, row] {
+            assert!(m.blocks[ph].body.contains(&inst_id(v)), "{v:?} made before the loop");
+            assert!(!m.blocks[head].body.contains(&inst_id(v)));
+        }
+        for v in [by_d, by_m1, read, lane] {
+            assert!(m.blocks[head].body.contains(&inst_id(v)), "{v:?} stays in the loop");
+        }
+        for &p in &m.blocks[head].phis {
+            let Op::Phi(inc) = &m.insts[p as usize].op else { panic!() };
+            assert!(inc.iter().any(|&(_, from)| from == ph));
+            assert!(!inc.iter().any(|&(_, from)| from == entry));
+        }
+        m.write();
+
+        // Nested loops: a value of neither loop leaves both.
+        let mut k = kit();
+        let i32t = k.m.int(32);
+        let (k0, k1, k4) = (k.m.i32(0), k.m.i32(1), k.m.i32(4));
+        let x = k.m.call(k.b, k.reads, vec![k0, k1]);
+        let (outer, inner, outer_latch, exit) =
+            (k.m.new_block(), k.m.new_block(), k.m.new_block(), k.m.new_block());
+        k.m.terminate(k.b, Term::Br(outer));
+        let oi = k.m.phi(outer, i32t);
+        k.m.terminate(outer, Term::Br(inner));
+        let ii = k.m.phi(inner, i32t);
+        let both = k.m.bin(inner, Bin::Add, x, k4);
+        let use_it = k.m.bin(inner, Bin::Add, both, ii);
+        k.m.call(inner, k.writes, vec![ii, use_it]);
+        let next_ii = k.m.bin(inner, Bin::Add, ii, k1);
+        let in_more = k.m.cmp(inner, pred::IULT, next_ii, k4);
+        k.m.terminate(inner, Term::CondBr(in_more, inner, outer_latch));
+        k.m.set_phi(ii, vec![(k0, outer), (next_ii, inner)]);
+        let next_oi = k.m.bin(outer_latch, Bin::Add, oi, k1);
+        let out_more = k.m.cmp(outer_latch, pred::IULT, next_oi, k4);
+        k.m.terminate(outer_latch, Term::CondBr(out_more, outer, exit));
+        k.m.set_phi(oi, vec![(k0, k.b), (next_oi, outer_latch)]);
+        k.m.terminate(exit, Term::Ret);
+        k.m.optimise(LICM);
+        assert!(k.m.blocks[k.b].body.contains(&inst_id(both)), "out of both loops");
+        assert!(!k.m.blocks[inner].body.contains(&inst_id(both)));
+        k.m.write();
+    }
+
+    #[test]
+    fn licm_leaves_handles_rows_and_sizes_in_blocks_some_rounds_skip() {
+        // `if (valid)` in a loop: handles, a row, a size query stay; plain
+        // math there still leaves.
+        for rows in [false, true] {
+            let mut k = kit();
+            let (i32t, i1t, f32t) = (k.m.int(32), k.m.int(1), k.m.float());
+            let hty = k.m.func_ty(i32t, vec![i32t, i32t, i1t, i1t]);
+            let aty = k.m.func_ty(i32t, vec![i32t, i32t, i32t]);
+            let fty = k.m.func_ty(i32t, vec![i32t, i32t]);
+            let uty = k.m.func_ty(f32t, vec![i32t, f32t]);
+            let heap = k.m.function("dx.op.createHandleFromHeap", hty, Some(Attr::ReadNone), false);
+            let ann = k.m.function("dx.op.annotateHandle", aty, Some(Attr::ReadNone), false);
+            let cb = k.m.function("dx.op.cbufferLoadLegacy.i32", aty, Some(Attr::ReadOnly), false);
+            let dims = k.m.function("dx.op.getDimensions", fty, Some(Attr::ReadOnly), false);
+            let unary = k.m.function("dx.op.unary.f32", uty, Some(Attr::ReadNone), false);
+            let (k0, k1, k3, k4, k13, k59, k72, k216, k218) = (
+                k.m.i32(0),
+                k.m.i32(1),
+                k.m.i32(3),
+                k.m.i32(4),
+                k.m.i32(13),
+                k.m.i32(59),
+                k.m.i32(72),
+                k.m.i32(216),
+                k.m.i32(218),
+            );
+            let (yes, no) = (k.m.bool(true), k.m.bool(false));
+            let slot = k.m.call(k.b, k.reads, vec![k0, k0]);
+            let valid = k.m.call(k.b, k.reads, vec![k1, k0]);
+            let xf = k.m.cast(k.b, Cast::Bitcast, slot, f32t);
+            let made = k.m.call(k.b, heap, vec![k218, k0, no, no]);
+            let (head, guarded, latch, exit) =
+                (k.m.new_block(), k.m.new_block(), k.m.new_block(), k.m.new_block());
+            k.m.terminate(k.b, Term::Br(head));
+            let idx = k.m.phi(head, i32t);
+            let has = k.m.cmp(head, pred::NE, valid, k0);
+            k.m.terminate(head, Term::CondBr(has, guarded, latch));
+            let h_dyn = k.m.call(guarded, heap, vec![k218, slot, no, yes]);
+            let h_ann = k.m.call(guarded, ann, vec![k216, h_dyn, k0]);
+            let row_dyn = k.m.call(guarded, cb, vec![k59, h_ann, k3]);
+            let row_made = k.m.call(guarded, cb, vec![k59, made, k3]);
+            let row_moving = k.m.call(guarded, cb, vec![k59, made, idx]);
+            let dim = k.m.call(guarded, dims, vec![k72, made]);
+            let sin = k.m.call(guarded, unary, vec![k13, xf]);
+            let sin_i = k.m.cast(guarded, Cast::Bitcast, sin, i32t);
+            let s0 = k.m.bin(guarded, Bin::Add, row_dyn, dim);
+            let s1 = k.m.bin(guarded, Bin::Add, s0, sin_i);
+            let s2 = k.m.bin(guarded, Bin::Add, s1, row_made);
+            let s3 = k.m.bin(guarded, Bin::Add, s2, row_moving);
+            k.m.call(guarded, k.writes, vec![idx, s3]);
+            k.m.terminate(guarded, Term::Br(latch));
+            let next = k.m.bin(latch, Bin::Add, idx, k1);
+            let more = k.m.cmp(latch, pred::IULT, next, k4);
+            k.m.terminate(latch, Term::CondBr(more, head, exit));
+            k.m.set_phi(idx, vec![(k0, k.b), (next, latch)]);
+            k.m.terminate(exit, Term::Ret);
+            let entry = k.b;
+            let mut m = k.m;
+            m.optimise(if rows { LICM | LICM_ROWS } else { LICM });
+            for v in [h_dyn, h_ann, row_dyn, row_moving, dim] {
+                assert!(m.blocks[guarded].body.contains(&inst_id(v)), "{v:?} stays (rows {rows})");
+            }
+            assert!(m.blocks[entry].body.contains(&inst_id(sin)), "math leaves");
+            // LICM_ROWS: a row at a constant index through a handle made
+            // before the loop leaves too; through a handle made in the
+            // skipped block, or at the loop's index, it stays.
+            assert_eq!(m.blocks[entry].body.contains(&inst_id(row_made)), rows, "rows {rows}");
+            assert_eq!(m.blocks[guarded].body.contains(&inst_id(row_made)), !rows);
+            m.write();
+        }
+    }
+
+    #[test]
+    fn licm_stops_at_a_discard_and_at_blocks_skipped_on_the_first_round() {
+        // Header `condbr ready, body, head`: `body` is not run by every
+        // entry; a handle, a row and a constant table read there stay.
+        {
+            let mut k = kit();
+            let (i32t, i1t) = (k.m.int(32), k.m.int(1));
+            let arr4 = k.m.array(4, i32t);
+            let init = k.m.undef(arr4);
+            let tbl = k.m.constant_global("tbl", init);
+            let hty = k.m.func_ty(i32t, vec![i32t, i32t, i1t, i1t]);
+            let fty = k.m.func_ty(i32t, vec![i32t, i32t, i32t]);
+            let heap = k.m.function("dx.op.createHandleFromHeap", hty, Some(Attr::ReadNone), false);
+            let cb = k.m.function("dx.op.cbufferLoadLegacy.i32", fty, Some(Attr::ReadOnly), false);
+            let (k0, k1, k4, k59, k218) = (k.m.i32(0), k.m.i32(1), k.m.i32(4), k.m.i32(59), k.m.i32(218));
+            let no = k.m.bool(false);
+            let at = k.m.call(k.b, k.reads, vec![k0, k0]);
+            let ptr = k.m.element(k.b, tbl, at);
+            let (head, body, exit) = (k.m.new_block(), k.m.new_block(), k.m.new_block());
+            k.m.terminate(k.b, Term::Br(head));
+            let iter = k.m.phi(head, i32t);
+            let next = k.m.bin(head, Bin::Add, iter, k1);
+            let ready = k.m.cmp(head, pred::EQ, iter, at);
+            k.m.terminate(head, Term::CondBr(ready, body, head));
+            let h = k.m.call(body, heap, vec![k218, at, no, no]);
+            let row = k.m.call(body, cb, vec![k59, h, k0]);
+            let entry_read = k.m.load(body, ptr);
+            let sum = k.m.bin(body, Bin::Add, row, entry_read);
+            k.m.call(body, k.writes, vec![iter, sum]);
+            let done = k.m.cmp(body, pred::IUGE, next, k4);
+            k.m.terminate(body, Term::CondBr(done, exit, head));
+            k.m.set_phi(iter, vec![(k0, k.b), (next, head), (next, body)]);
+            k.m.terminate(exit, Term::Ret);
+            k.m.optimise(LICM);
+            for v in [h, row, entry_read] {
+                assert!(k.m.blocks[body].body.contains(&inst_id(v)), "{v:?} stays");
+            }
+            k.m.write();
+        }
+        // A discard in the header: a row before it leaves, one after it (in
+        // the header or the block it goes on to) and a table read after it stay.
+        {
+            let mut k = kit();
+            let (i32t, i1t, void) = (k.m.int(32), k.m.int(1), k.m.void());
+            let dty = k.m.func_ty(void, vec![i32t, i1t]);
+            k.m.ptr(dty);
+            let fty = k.m.func_ty(i32t, vec![i32t, i32t, i32t]);
+            let discard = k.m.function("dx.op.discard", dty, Some(Attr::NoUnwind), false);
+            let cb = k.m.function("dx.op.cbufferLoadLegacy.i32", fty, Some(Attr::ReadOnly), false);
+            let arr4 = k.m.array(4, i32t);
+            let init = k.m.undef(arr4);
+            let tbl = k.m.constant_global("tbl_d", init);
+            let (k0, k1, k4, k59, k82) = (k.m.i32(0), k.m.i32(1), k.m.i32(4), k.m.i32(59), k.m.i32(82));
+            let at = k.m.call(k.b, k.reads, vec![k0, k0]);
+            let bad = k.m.cmp(k.b, pred::IUGE, at, k4);
+            let ptr = k.m.element(k.b, tbl, at);
+            let (head, b1, exit) = (k.m.new_block(), k.m.new_block(), k.m.new_block());
+            k.m.terminate(k.b, Term::Br(head));
+            let iter = k.m.phi(head, i32t);
+            let before = k.m.call(head, cb, vec![k59, at, k0]);
+            k.m.call(head, discard, vec![k82, bad]);
+            let after = k.m.call(head, cb, vec![k59, at, k1]);
+            let table_after = k.m.load(head, ptr);
+            k.m.terminate(head, Term::Br(b1));
+            let in_b1 = k.m.call(b1, cb, vec![k59, at, k4]);
+            let s0 = k.m.bin(b1, Bin::Add, before, after);
+            let s1 = k.m.bin(b1, Bin::Add, s0, table_after);
+            let s2 = k.m.bin(b1, Bin::Add, s1, in_b1);
+            k.m.call(b1, k.writes, vec![iter, s2]);
+            let next = k.m.bin(b1, Bin::Add, iter, k1);
+            let more = k.m.cmp(b1, pred::IULT, next, k4);
+            k.m.terminate(b1, Term::CondBr(more, head, exit));
+            k.m.set_phi(iter, vec![(k0, k.b), (next, b1)]);
+            k.m.terminate(exit, Term::Ret);
+            k.m.optimise(LICM);
+            assert!(k.m.blocks[k.b].body.contains(&inst_id(before)), "before the discard: leaves");
+            assert!(k.m.blocks[head].body.contains(&inst_id(after)));
+            assert!(k.m.blocks[head].body.contains(&inst_id(table_after)));
+            assert!(k.m.blocks[b1].body.contains(&inst_id(in_b1)));
+            k.m.write();
+        }
+        // Without the discard, a row in the block the header goes on to leaves.
+        {
+            let mut k = kit();
+            let i32t = k.m.int(32);
+            let fty = k.m.func_ty(i32t, vec![i32t, i32t, i32t]);
+            let cb = k.m.function("dx.op.cbufferLoadLegacy.i32", fty, Some(Attr::ReadOnly), false);
+            let (k0, k1, k4, k59) = (k.m.i32(0), k.m.i32(1), k.m.i32(4), k.m.i32(59));
+            let h = k.m.call(k.b, k.reads, vec![k0, k0]);
+            let (head, b1, exit) = (k.m.new_block(), k.m.new_block(), k.m.new_block());
+            k.m.terminate(k.b, Term::Br(head));
+            let iter = k.m.phi(head, i32t);
+            k.m.terminate(head, Term::Br(b1));
+            let row = k.m.call(b1, cb, vec![k59, h, k0]);
+            k.m.call(b1, k.writes, vec![iter, row]);
+            let next = k.m.bin(b1, Bin::Add, iter, k1);
+            let more = k.m.cmp(b1, pred::IULT, next, k4);
+            k.m.terminate(b1, Term::CondBr(more, head, exit));
+            k.m.set_phi(iter, vec![(k0, k.b), (next, b1)]);
+            k.m.terminate(exit, Term::Ret);
+            k.m.optimise(LICM);
+            assert!(k.m.blocks[k.b].body.contains(&inst_id(row)), "leaves");
+            k.m.write();
+        }
     }
 }
