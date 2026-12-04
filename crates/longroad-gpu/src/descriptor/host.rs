@@ -1788,7 +1788,18 @@ fn view_home(
     shadow: std::sync::Arc<crate::shadow::Shadow>,
     start: u64,
     len: u64,
+    elements: (u32, bool, u32),
+) -> std::sync::Arc<crate::shadow::Shadow> {
+    view_home_with(shadow, start, len, elements, crate::shadow::exact)
+}
+
+/// [`view_home`], with `exact` asked for a copy of the view's own bytes.
+fn view_home_with(
+    shadow: std::sync::Arc<crate::shadow::Shadow>,
+    start: u64,
+    len: u64,
     (stride, raw, format): (u32, bool, u32),
+    exact: impl FnOnce(u64, u64) -> Option<std::sync::Arc<crate::shadow::Shadow>>,
 ) -> std::sync::Arc<crate::shadow::Shadow> {
     let Some(offset) = shadow.offset_in(start).map(|_| shadow.offset(start)) else {
         return shadow;
@@ -1800,7 +1811,7 @@ fn view_home(
     if !off_elements(offset, stride, raw, element) {
         return shadow;
     }
-    crate::shadow::exact(start, len).unwrap_or(shadow)
+    exact(start, len).unwrap_or(shadow)
 }
 
 /// For device-removed reports: what the slots of the title's view heap that
@@ -4706,6 +4717,160 @@ pub(crate) fn buffer_copy(view: &View) -> Option<(std::sync::Arc<crate::shadow::
     }
     let shadow = crate::shadow::find(address, len)?;
     Some((view_home(shadow, address, len, view_elements(view)?), address, len))
+}
+
+/// As [`buffer_copy`], for a draw of list `list` (its address) translated on
+/// this thread: the copies found are remembered for the list ([`CopyMemo`]).
+/// `LONGROAD_COPY_MEMO=0`: asked anew each time, as before.
+pub(crate) fn buffer_copy_for(list: usize, view: &View) -> Option<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> {
+    if !copy_memo() {
+        return buffer_copy(view);
+    }
+    let (address, len) = buffer_range(view)?;
+    if len == 0 {
+        return None;
+    }
+    let find = |a: u64, l: u64| remembered(list, false, a, l, crate::shadow::find);
+    let exact = |a: u64, l: u64| remembered(list, true, a, l, crate::shadow::exact);
+    if view_extent()
+        && let Some((base, width)) = buffer_extent(view)
+        // (The console is lax: a view may begin past its buffer's end.)
+        && address >= base
+        && address - base < width.max(1)
+        && let Some(shadow) = find(base, width)
+    {
+        return Some((view_home_with(shadow, address, len, view_elements(view)?, exact), address, len));
+    }
+    let shadow = find(address, len)?;
+    Some((view_home_with(shadow, address, len, view_elements(view)?, exact), address, len))
+}
+
+/// Whether [`buffer_copy_for`] remembers (`LONGROAD_COPY_MEMO=0`: not).
+fn copy_memo() -> bool {
+    crate::toggled!("LONGROAD_COPY_MEMO")
+}
+
+/// A list-translating thread's answers of [`crate::shadow::find`] and
+/// [`crate::shadow::exact`] for the list it translates (2026-12-04). The
+/// draws of a list name the same buffer views again and again, and each ask
+/// went through the thread's remembered answers (a `Weak` raised on a copy
+/// all six threads count), the table of buffers (its lock and a dozen tree
+/// nodes) and, for memory outside buffers, the table of windows (its lock
+/// and the copy's use marks): 415 ms a second of the six threads under
+/// `draw::readable`, the tables' tree 125 more (WPR wpr-st-1). Kept while the
+/// list is the same and neither table changed
+/// ([`crate::shadow::tables_changed`]): an answer given then is the one the
+/// tables give now. The copies are held meanwhile, as the list's refreshes
+/// hold them; the same copy, so nothing drawn differs.
+struct CopyMemo {
+    list: usize,
+    changed: (u64, u64),
+    /// By (address, bytes, whether the copy is of the view's own bytes).
+    found: std::collections::HashMap<
+        (u64, u64, bool),
+        std::sync::Arc<crate::shadow::Shadow>,
+        std::hash::BuildHasherDefault<crate::host::AddressHash>,
+    >,
+}
+
+thread_local! {
+    static COPY_MEMO: std::cell::RefCell<CopyMemo> = std::cell::RefCell::new(CopyMemo {
+        list: 0,
+        changed: (0, 0),
+        found: Default::default(),
+    });
+}
+
+/// Since the last frame line: asks answered from [`CopyMemo`], asked of the
+/// tables, and the times a thread's memo was emptied with answers in it (by
+/// another list, a change to the tables, or its size).
+static COPY_MEMO_COUNTS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+thread_local! {
+    /// This thread's [`COPY_MEMO_COUNTS`] not added yet (added every 256 asks).
+    static COPY_MEMO_MINE: std::cell::Cell<[u64; 3]> = const { std::cell::Cell::new([0; 3]) };
+}
+
+fn copy_memo_count(i: usize) {
+    COPY_MEMO_MINE.with(|c| {
+        let mut n = c.get();
+        n[i] += 1;
+        if n[0] + n[1] >= 256 || i == 2 {
+            for (k, v) in n.iter().enumerate() {
+                if *v > 0 {
+                    COPY_MEMO_COUNTS[k].fetch_add(*v, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            n = [0; 3];
+        }
+        c.set(n);
+    });
+}
+
+/// `ask(address, len)` for list `list`, from this thread's [`CopyMemo`] when
+/// it has the answer.
+fn remembered(
+    list: usize,
+    exact: bool,
+    address: u64,
+    len: u64,
+    ask: fn(u64, u64) -> Option<std::sync::Arc<crate::shadow::Shadow>>,
+) -> Option<std::sync::Arc<crate::shadow::Shadow>> {
+    /// Answers kept at most: past it, emptied (a list that names this many
+    /// buffers holds them through its refreshes anyway).
+    const MOST: usize = 1024;
+    let changed = crate::shadow::tables_changed();
+    let (hit, old) = COPY_MEMO.with(|m| {
+        let mut m = m.borrow_mut();
+        let mut old = None;
+        if m.list != list || m.changed != changed || m.found.len() >= MOST {
+            if !m.found.is_empty() {
+                old = Some(std::mem::take(&mut m.found));
+            }
+            m.list = list;
+            m.changed = changed;
+        }
+        (m.found.get(&(address, len, exact)).cloned(), old)
+    });
+    // Let go outside the memo's borrow: a copy whose table let it go is
+    // released here.
+    if let Some(old) = old {
+        drop(old);
+        copy_memo_count(2);
+    }
+    if hit.is_some() {
+        copy_memo_count(0);
+        return hit;
+    }
+    copy_memo_count(1);
+    let shadow = ask(address, len)?;
+    // Remembered only if nothing changed since before the ask (the ask may
+    // have made the copy, a change itself: then it is asked once more).
+    if crate::shadow::tables_changed() == changed {
+        COPY_MEMO.with(|m| {
+            let mut m = m.borrow_mut();
+            if m.list == list && m.changed == changed {
+                m.found.insert((address, len, exact), shadow.clone());
+            }
+        });
+    }
+    Some(shadow)
+}
+
+/// With the frame line: how [`CopyMemo`] did since the last one. Nothing
+/// while it is off.
+pub(crate) fn copy_memo_line(frames: f64) {
+    let [hit, asked, emptied] = [0, 1, 2].map(|i| COPY_MEMO_COUNTS[i].swap(0, std::sync::atomic::Ordering::Relaxed));
+    if hit + asked == 0 {
+        return;
+    }
+    tracing::info!(
+        "buffer views' copies remembered by list (LONGROAD_COPY_MEMO=0: not): {:.0} answered from memory per frame, {:.0} asked of the tables, {:.1} times emptied ({:.1} % remembered)",
+        hit as f64 / frames,
+        asked as f64 / frames,
+        emptied as f64 / frames,
+        100.0 * hit as f64 / (hit + asked) as f64
+    );
 }
 
 /// [`buffer_range`] of an unordered access view of memory at `base`.

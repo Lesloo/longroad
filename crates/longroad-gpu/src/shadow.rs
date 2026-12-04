@@ -3352,7 +3352,12 @@ pub(crate) fn let_go_idle() {
             })
             .map(|(key, _)| *key)
             .collect();
-        idle.into_iter().filter_map(|key| map.remove(&key)).collect()
+        let gone: Vec<Arc<Shadow>> = idle.into_iter().filter_map(|key| map.remove(&key)).collect();
+        if !gone.is_empty() {
+            // (None of them is remembered by a list, which would hold it; counted all the same.)
+            LOOSE_CHANGED.fetch_add(1, Ordering::SeqCst);
+        }
+        gone
     };
     if !gone.is_empty() {
         let (went, bytes) = (gone.len(), gone.iter().map(|s| s.len).sum::<u64>());
@@ -5503,7 +5508,12 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
             .filter(|(key, shadow)| shadow.place.is_some() && key.0 + key.1 > at)
             .map(|(key, _)| *key)
             .collect();
+        let before = gone.len();
         gone.extend(keys.into_iter().filter_map(|key| map.remove(&key)));
+        if gone.len() > before {
+            // Taken out whoever holds them: what threads remember is of before.
+            LOOSE_CHANGED.fetch_add(1, Ordering::SeqCst);
+        }
     }
     {
         // As `lookup` finds a buffer: among the 256 that start below.
@@ -5952,6 +5962,20 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
 /// Copies of title memory outside buffers, by (start, length).
 static LOOSE: std::sync::RwLock<BTreeMap<(u64, u64), Arc<Shadow>>> = std::sync::RwLock::new(BTreeMap::new());
 
+/// How often [`LOOSE`] got a window or lost one (2026-12-04): with
+/// [`BUFFERS_CHANGED`], whether an answer a list remembers is still the one
+/// the tables give ([`tables_changed`]).
+static LOOSE_CHANGED: AtomicU64 = AtomicU64::new(1);
+
+/// The counts of changes to the tables of title buffers and of windows: an
+/// answer of [`find`] or [`exact`] given while both stood where they stand
+/// now is still the one they give, as long as the asker holds the copy (a
+/// copy held by any but its table is not let go; [`in_place_let_go`], which
+/// takes copies out whoever holds them, counts as a change).
+pub(crate) fn tables_changed() -> (u64, u64) {
+    (BUFFERS_CHANGED.load(Ordering::SeqCst), LOOSE_CHANGED.load(Ordering::SeqCst))
+}
+
 /// DEBUG (`LONGROAD_WINDOW_ZEROS=1`; a thread of its own, every 30 s): of the
 /// windows whose one buffer lies in the PC's memory (no card side, not
 /// mapped on the card, not in place), the bytes of the 64 KiB tiles that
@@ -6089,6 +6113,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         let shadow = Arc::new(Shadow::placed(placed, start, len, true));
         note(&shadow);
         map.insert((start, len), shadow.clone());
+        LOOSE_CHANGED.fetch_add(1, Ordering::SeqCst);
         return Some(shadow);
     }
     // One buffer in the card's memory, filled by the CPU through the bus.
@@ -6102,6 +6127,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         let shadow = Arc::new(shadow);
         note(&shadow);
         map.insert((start, len), shadow.clone());
+        LOOSE_CHANGED.fetch_add(1, Ordering::SeqCst);
         return Some(shadow);
     }
     // Where it would be one buffer in the PC's memory, it is held tile by
@@ -6121,6 +6147,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         let shadow = Arc::new(shadow);
         note(&shadow);
         map.insert((start, len), shadow.clone());
+        LOOSE_CHANGED.fetch_add(1, Ordering::SeqCst);
         return Some(shadow);
     }
     let (buffer, data) = host()?.shared_buffer(len)?;
@@ -6159,6 +6186,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     }
     note(&shadow);
     map.insert((start, len), shadow.clone());
+    LOOSE_CHANGED.fetch_add(1, Ordering::SeqCst);
     Some(shadow)
 }
 

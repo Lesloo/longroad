@@ -10890,6 +10890,7 @@ impl Meter {
         );
         crate::indirect::merge::line(frames);
         crate::shadow::exact_line(frames);
+        crate::descriptor::host::copy_memo_line(frames);
         crate::pagewin::line(frames);
         crate::descriptor::sync_line(frames);
         late_line(frames);
