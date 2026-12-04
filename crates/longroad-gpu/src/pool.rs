@@ -51,6 +51,9 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     if let Ok(mut pool) = TEXTURES.try_lock() {
         pool.reclaim(tick, limit, true);
     }
+    if let Ok(mut pool) = SMALL.try_lock() {
+        pool.reclaim(tick, limit, true);
+    }
     if let Ok(mut pool) = STAGING.try_lock() {
         let staging_limit = if crate::residency::critical_commit() {
             0
@@ -420,6 +423,22 @@ struct Census {
     full: [u64; 4],
 }
 
+impl Census {
+    /// Counts `other`'s blocks (another pool's) in with these.
+    fn add(&mut self, other: &Census) {
+        self.blocks += other.blocks;
+        self.empty += other.empty;
+        self.free += other.free;
+        self.ranges += other.ranges;
+        self.largest = self.largest.max(other.largest);
+        self.wide += other.wide;
+        self.resting += other.resting;
+        for (a, b) in self.full.iter_mut().zip(other.full) {
+            *a += b;
+        }
+    }
+}
+
 /// A mapped upload buffer's memory.
 #[derive(Clone)]
 struct Upload(ID3D12Resource, *mut u8);
@@ -427,7 +446,38 @@ struct Upload(ID3D12Resource, *mut u8);
 unsafe impl Send for Upload {}
 
 static TEXTURES: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(SPARE_KEPT));
+/// The blocks of the textures placed at multiples of 4 KiB, while
+/// [`small_apart`]: none of them shares a block with a texture at a 64 KiB
+/// multiple.
+static SMALL: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(SPARE_KEPT));
 static STAGING: Mutex<Pool<Upload>> = Mutex::new(Pool::new(STAGING_KEPT));
+
+/// [`SMALL`]'s blocks as [`PLACED`] and [`card_block_fullness`] number them:
+/// after every block [`TEXTURES`] can have.
+const SMALL_BLOCKS: usize = 1 << 24;
+
+/// Whether the textures placed at multiples of 4 KiB ([`small_placement`])
+/// are cut from blocks of their own ([`SMALL`]), apart from those at 64 KiB
+/// multiples (`LONGROAD_POOL_SMALL_APART=0`: one pool for both, as before).
+/// Nothing changes without small placement: every texture lies at 64 KiB
+/// multiples then.
+///
+/// Port of Darner 47ce3bf (tyr0nsur/Darner #151, 2026-12-04): a texture at
+/// a 4 KiB multiple sharing a 64 KiB page of a block with one at a 64 KiB
+/// multiple showed black walls there; with the two apart none did, and the
+/// small placement kept about 2.4 GB less on the card while driving, with
+/// twice as many textures held.
+fn small_apart() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LONGROAD_POOL_SMALL_APART").is_none_or(|v| v != "0"))
+}
+
+/// The card's pool for a texture at multiples of `align`, and whether it is
+/// [`SMALL`] (`apart`: [`small_apart`]).
+fn card_pool(align: u64, apart: bool) -> (&'static Mutex<Pool<ID3D12Heap>>, bool) {
+    let small = apart && align < 64 << 10;
+    (if small { &SMALL } else { &TEXTURES }, small)
+}
 
 fn lock<T>(m: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -485,15 +535,25 @@ fn set_priority(device: &ID3D12Device, heap: &ID3D12Heap, priority: D3D12_RESIDE
 pub(crate) fn texture_room() -> u64 {
     static RESTING: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let count_resting = *RESTING.get_or_init(|| std::env::var_os("LONGROAD_ROOM_RESTING").is_some_and(|v| v == "1"));
-    let pool = lock(&TEXTURES);
-    let room = (pool.blocks() as u64 * BLOCK).saturating_sub(HELD.load(Ordering::Relaxed));
-    if count_resting { room } else { room.saturating_sub(pool.resting_bytes) }
+    // (Both card pools: HELD counts the pieces of either.)
+    let (blocks, resting) = {
+        let pool = lock(&TEXTURES);
+        (pool.blocks(), pool.resting_bytes)
+    };
+    let (small_blocks, small_resting) = {
+        let pool = lock(&SMALL);
+        (pool.blocks(), pool.resting_bytes)
+    };
+    let room = ((blocks + small_blocks) as u64 * BLOCK).saturating_sub(HELD.load(Ordering::Relaxed));
+    if count_resting { room } else { room.saturating_sub(resting + small_resting) }
 }
 
-/// For the memory line: blocks of textures and of staging buffers, in MiB.
+/// For the memory line: blocks of textures (both card pools) and of staging
+/// buffers, in MiB.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn memory() -> [u64; 2] {
-    [lock(&TEXTURES).blocks() as u64 * (BLOCK >> 20), lock(&STAGING).blocks() as u64 * (BLOCK >> 20)]
+    let textures = lock(&TEXTURES).blocks() + lock(&SMALL).blocks();
+    [textures as u64 * (BLOCK >> 20), lock(&STAGING).blocks() as u64 * (BLOCK >> 20)]
 }
 
 /// Whether the texture blocks are counted in the log every five seconds
@@ -553,18 +613,22 @@ fn counted(piece: Piece, small: u64, made: bool) {
 
 /// The log's line of [`stats_on`].
 fn stats() {
-    let c = lock(&TEXTURES).census();
+    // Both card pools ([`SMALL`]'s blocks also counted on their own).
+    let mut c = lock(&TEXTURES).census();
+    let small = lock(&SMALL).census();
+    c.add(&small);
     let live: [[u64; 2]; 5] = std::array::from_fn(|i| std::array::from_fn(|j| LIVE[i][j].load(Ordering::Relaxed)));
     let smaller: [u64; 3] = std::array::from_fn(|i| SMALLER[i].load(Ordering::Relaxed));
     let mb = |bytes: u64| bytes >> 20;
     tracing::info!(
-        "texture blocks (LONGROAD_POOL_STATS=1): {} of them ({} MB), {} MB held by {} textures, {} MB free now in {} ranges (the largest \
+        "texture blocks (LONGROAD_POOL_STATS=1): {} of them ({} MB; {} of them for small textures alone), {} MB held by {} textures, {} MB free now in {} ranges (the largest \
          {} KB; {} MB of it in ranges of 1 MiB and more), {} MB resting, {} blocks empty; blocks by how full: {} under a quarter, {} \
          under a half, {} under three quarters, {} above; textures by their piece: {} of 64 KiB ({} MB), {} to 256 KiB ({} MB), {} to \
          1 MiB ({} MB), {} to 4 MiB ({} MB), {} larger ({} MB); {} of them could lie at multiples of 4 KiB and would hold {} MB where \
          they hold {} MB",
         c.blocks,
         mb(c.blocks * BLOCK),
+        small.blocks,
         mb(HELD.load(Ordering::Relaxed)),
         live.iter().map(|l| l[0]).sum::<u64>(),
         mb(c.free),
@@ -645,6 +709,8 @@ struct Reclaim {
     small: u64,
     /// Cut from a parked block (the PC's memory, [`park_on`]), not the card's.
     parked: bool,
+    /// Cut from a block of [`SMALL`] (not parked).
+    apart: bool,
     /// The texture's raw pointer, for [`PLACED`].
     raw: usize,
 }
@@ -693,7 +759,7 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
                 lock(&PARKED).give(gone.piece, now());
             } else {
                 HELD.fetch_sub(gone.piece.len, Ordering::Relaxed);
-                lock(&TEXTURES).give(gone.piece, now());
+                lock(if gone.apart { &SMALL } else { &TEXTURES }).give(gone.piece, now());
             }
         }
         left
@@ -863,12 +929,19 @@ pub(crate) fn begun_before(texture: &ID3D12Resource) -> Option<u64> {
 }
 
 /// Makes `texture` give `piece` back when the last reference to it goes (to
-/// the parked pool if `parked`).
-fn give_back_with(texture: &ID3D12Resource, piece: Piece, small: u64, parked: bool) {
+/// the parked pool if `parked`, to [`SMALL`] if `apart`).
+fn give_back_with(texture: &ID3D12Resource, piece: Piece, small: u64, parked: bool, apart: bool) {
     const KEY: GUID = GUID::from_u128(0x6f0e2f0c_5a59_4b1e_9a3f_7f4d2c9be713);
     let raw = texture.as_raw() as usize;
-    let made =
-        Box::into_raw(Box::new(Reclaim { methods: &RECLAIM.0, references: AtomicU32::new(1), piece, small, parked, raw }));
+    let made = Box::into_raw(Box::new(Reclaim {
+        methods: &RECLAIM.0,
+        references: AtomicU32::new(1),
+        piece,
+        small,
+        parked,
+        apart,
+        raw,
+    }));
     // SAFETY: a COM object of ours with one reference, which this takes and
     // drops at the end; the texture takes its own.
     unsafe {
@@ -882,7 +955,8 @@ fn give_back_with(texture: &ID3D12Resource, piece: Piece, small: u64, parked: bo
     }
     // (Taken out when the piece comes back: `release`.)
     if park_on() {
-        PLACED.lock().unwrap_or_else(|e| e.into_inner()).insert(raw, (parked, piece.block));
+        let block = if apart { SMALL_BLOCKS + piece.block } else { piece.block };
+        PLACED.lock().unwrap_or_else(|e| e.into_inner()).insert(raw, (parked, block));
     }
 }
 
@@ -939,12 +1013,12 @@ pub(crate) unsafe fn texture(
         take_card(device, len, align)
     };
     #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
-    let (piece, heap, again, parked) = match on_card {
-        Some((piece, heap, again)) => {
+    let (piece, heap, again, parked, apart) = match on_card {
+        Some((piece, heap, again, apart)) => {
             if park && !CARD_ROOM.load(Ordering::Relaxed) {
                 PARK[PARK_HOLE_USED].fetch_add(1, Ordering::Relaxed);
             }
-            (piece, heap, again, false)
+            (piece, heap, again, false, apart)
         }
         None if park => {
             let ripe = Ripe::now();
@@ -956,7 +1030,7 @@ pub(crate) unsafe fn texture(
                 }
                 parked_heap(device)
             })?;
-            (piece, heap, again, true)
+            (piece, heap, again, true, false)
         }
         None => return None,
     };
@@ -973,7 +1047,7 @@ pub(crate) unsafe fn texture(
                 HELD.fetch_add(piece.len, Ordering::Relaxed);
             }
             counted(piece, small, true);
-            give_back_with(&made, piece, small, parked);
+            give_back_with(&made, piece, small, parked, apart);
             made_now(&made);
             #[cfg(feature = "diagnostics")]
             if !parked {
@@ -981,7 +1055,8 @@ pub(crate) unsafe fn texture(
                 where_the_card_reads(&heap, &made, piece);
                 crate::book::block(&heap, &made, piece.start, BLOCK);
                 crate::book::note(made.as_raw() as usize, || {
-                    let block = lock(&TEXTURES).blocks.get(piece.block).and_then(Option::as_ref).map(|b| (b.made, b.since));
+                    let pool = if apart { &SMALL } else { &TEXTURES };
+                    let block = lock(pool).blocks.get(piece.block).and_then(Option::as_ref).map(|b| (b.made, b.since));
                     let (submission, since) = block.unwrap_or_default();
                     format!(
                         "; piece {:#x}+{:#x} of block {} {:#x} made {:.1} s before it at submission {submission}, used before: {again}, made at submissions {:?}",
@@ -997,16 +1072,26 @@ pub(crate) unsafe fn texture(
             Some(made)
         }
         _ => {
-            lock(if parked { &PARKED } else { &TEXTURES }).give(piece, now());
+            lock(if parked {
+                &PARKED
+            } else if apart {
+                &SMALL
+            } else {
+                &TEXTURES
+            })
+            .give(piece, now());
             None
         }
     }
 }
 
 /// A piece of the card's texture blocks for `len` bytes at a multiple of
-/// `align`, and its block; a new block only while [`card_block_allowed`].
-fn take_card(device: &ID3D12Device, len: u64, align: u64) -> Option<(Piece, ID3D12Heap, bool)> {
-    lock(&TEXTURES).take_ripe(len, align, now(), Ripe::now(), || {
+/// `align`, its block, whether that part was used before, and whether the
+/// block is [`SMALL`]'s ([`card_pool`]); a new block only while
+/// [`card_block_allowed`].
+fn take_card(device: &ID3D12Device, len: u64, align: u64) -> Option<(Piece, ID3D12Heap, bool, bool)> {
+    let (pool, apart) = card_pool(align, small_apart());
+    let (piece, heap, again) = lock(pool).take_ripe(len, align, now(), Ripe::now(), || {
         if park_on() && !card_block_allowed() {
             PARK[PARK_CARD_REFUSED].fetch_add(1, Ordering::Relaxed);
             return None;
@@ -1033,7 +1118,8 @@ fn take_card(device: &ID3D12Device, len: u64, align: u64) -> Option<(Piece, ID3D
             set_priority(device, h, priority);
         }
         heap
-    })
+    })?;
+    Some((piece, heap, again, apart))
 }
 
 // Parked textures (`LONGROAD_TEX_PARK`; off by default). Ported from
@@ -1202,15 +1288,16 @@ pub(crate) fn block_of(texture: &ID3D12Resource) -> Option<usize> {
 /// Of each card texture block, the thousandths of it held (pieces resting
 /// count as held).
 pub(crate) fn card_block_fullness() -> std::collections::HashMap<usize, u64> {
-    let p = lock(&TEXTURES);
-    p.blocks
-        .iter()
-        .enumerate()
-        .filter_map(|(i, b)| {
+    // [`SMALL`]'s blocks numbered from [`SMALL_BLOCKS`], as [`PLACED`] has them.
+    let mut out = std::collections::HashMap::new();
+    for (pool, first) in [(&TEXTURES, 0), (&SMALL, SMALL_BLOCKS)] {
+        let p = lock(pool);
+        out.extend(p.blocks.iter().enumerate().filter_map(|(i, b)| {
             let free: u64 = b.as_ref()?.free.0.values().sum();
-            Some((i, BLOCK.saturating_sub(free) * 1000 / BLOCK))
-        })
-        .collect()
+            Some((first + i, BLOCK.saturating_sub(free) * 1000 / BLOCK))
+        }));
+    }
+    out
 }
 
 /// Takes a block's bytes from `headroom` if it has them.
@@ -1325,7 +1412,9 @@ pub(crate) fn park_has_room(bytes: u64) -> bool {
     let hole = |pool: &'static Mutex<Pool<ID3D12Heap>>| {
         lock(pool).blocks.iter().flatten().any(|b| b.free.0.values().any(|&len| len >= need))
     };
-    hole(&PARKED) || hole(&TEXTURES)
+    // (Only a texture of 64 KiB and less can lie at a 4 KiB multiple, in
+    // [`SMALL`]'s blocks.)
+    hole(&PARKED) || hole(&TEXTURES) || (bytes <= 64 << 10 && hole(&SMALL))
 }
 
 /// Whether the card is over the park's target ([`park_card_target`]), and
@@ -1426,6 +1515,30 @@ pub(crate) fn park_line() -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Textures at 4 KiB multiples go to blocks of their own while apart,
+    /// every other texture (and every one without apart) to the others.
+    #[test]
+    fn small_textures_are_cut_from_blocks_of_their_own() {
+        let small = |align: u64, apart: bool| card_pool(align, apart).1;
+        assert!(small(4096, true));
+        assert!(!small(64 << 10, true));
+        assert!(!small(4 << 20, true));
+        assert!(!small(4096, false));
+        assert!(std::ptr::eq(card_pool(4096, true).0, &SMALL));
+        assert!(std::ptr::eq(card_pool(64 << 10, true).0, &TEXTURES));
+        assert!(std::ptr::eq(card_pool(4096, false).0, &TEXTURES));
+    }
+
+    /// Two pools' censuses add up, the largest range the larger of the two.
+    #[test]
+    fn censuses_of_two_pools_add_up() {
+        let mut a = Census { blocks: 2, empty: 1, free: 10, ranges: 3, largest: 6, wide: 0, resting: 1, full: [1, 0, 1, 0] };
+        let b = Census { blocks: 1, empty: 0, free: 4, ranges: 1, largest: 4, wide: 2, resting: 0, full: [0, 0, 0, 1] };
+        a.add(&b);
+        assert_eq!((a.blocks, a.empty, a.free, a.ranges, a.largest, a.wide, a.resting), (3, 1, 14, 4, 6, 2, 1));
+        assert_eq!(a.full, [1, 0, 1, 1]);
+    }
 
     #[test]
     fn ranges_are_cut_aligned_and_join_again() {
