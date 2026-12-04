@@ -556,6 +556,10 @@ pub(crate) struct State {
     /// The dynamic slots the list holds: title heap, host heap id, first,
     /// count; given back when the list has run, is reset or released.
     dynamic: Vec<(usize, u64, u32, u32)>,
+    /// What is left of the run of dynamic slots this list took ahead last
+    /// ([`State::take_dynamic`]), one of [`State::dynamic`]'s: title heap, host
+    /// heap id, next slot, end.
+    ahead: Option<(usize, u64, u32, u32)>,
     /// Root SRVs bound as one-view tables in this list: (title heap, title
     /// address; 0 for none) → dynamic slot, and the host copy the slot
     /// shows: later draws of the list bring that one up to date, whatever
@@ -599,12 +603,68 @@ impl State {
         for (heap, id, first, n) in self.dynamic.drain(..) {
             crate::descriptor::release_dynamic(heap, id, first, n);
         }
+        // (Given back with the rest.)
+        self.ahead = None;
         self.fresh_tables.clear();
         self.recording = 0;
         self.root_srv_slots.clear();
         self.root_uav_slots.clear();
         self.tables_gone = true;
     }
+
+    /// `n` consecutive dynamic slots of `host` (of the title heap `heap`) for
+    /// a table of this list, held with the list's others ([`State::dynamic`])
+    /// until it has run: the first's index. From what is left of the run the
+    /// list took ahead last, else from a new run of [`dynamic_ahead`] slots,
+    /// else (a longer table, a heap with under a quarter of its slots free,
+    /// no such run free) alone, as before. 2026-12-04: the six
+    /// list-translating threads took every table's slots under the heap's
+    /// one lock, ~20 ms a second of each (`HostHeap::dynamic` and the waits
+    /// for its lock, WPR wpr-st-1), and their tables' slots lay side by side,
+    /// so neighbouring slots' records (`kept`, `kept_raw`, twins, strides)
+    /// shared cache lines between threads. A list's tables now lie in runs
+    /// of its own. `LONGROAD_DYNAMIC_AHEAD=0` (or 1): every table alone.
+    fn take_dynamic(&mut self, heap: usize, host: &crate::descriptor::host::HostHeap, n: u32) -> Option<u32> {
+        if n == 0 {
+            return None;
+        }
+        let id = host.id();
+        if let Some((h, i, next, end)) = &mut self.ahead
+            && *h == heap
+            && *i == id
+            && *end - *next >= n
+        {
+            let first = *next;
+            *next += n;
+            return Some(first);
+        }
+        let run = dynamic_ahead();
+        if run > n {
+            let (free, all) = host.dynamic_room();
+            if free >= all / 4
+                && let Some(first) = host.dynamic_ahead(run)
+            {
+                self.dynamic.push((heap, id, first, run));
+                self.ahead = Some((heap, id, first + n, first + run));
+                return Some(first);
+            }
+        }
+        let first = host.dynamic(n).or_else(|| {
+            crate::host::settle_for_fence();
+            host.dynamic(n)
+        })?;
+        self.dynamic.push((heap, id, first, n));
+        Some(first)
+    }
+}
+
+/// How many dynamic slots a list takes at once for its tables
+/// ([`State::take_dynamic`]): `LONGROAD_DYNAMIC_AHEAD`, 64 unless set.
+fn dynamic_ahead() -> u32 {
+    static RUN: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *RUN.get_or_init(|| {
+        std::env::var("LONGROAD_DYNAMIC_AHEAD").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(64).min(4096)
+    })
 }
 
 /// An experiment on the title's scissor rectangles (`LONGROAD_SCISSOR_TEST=full`):
@@ -2497,13 +2557,9 @@ impl State {
             Some((index, shadow)) => (*index, address.zip(shadow.clone())),
             None => {
                 let shadow = address.and_then(|a| find(a).map(|s| (a, s)));
-                let Some(index) = host.dynamic(1).or_else(|| {
-                    crate::host::settle_for_fence();
-                    host.dynamic(1)
-                }) else {
+                let Some(index) = self.take_dynamic(key.0, host, 1) else {
                     return false;
                 };
-                self.dynamic.push((key.0, host.id(), index, 1));
                 if let Some((a, s)) = &shadow {
                     // SAFETY: a live buffer.
                     let base = unsafe { s.buffer.GetGPUVirtualAddress() };
@@ -2571,13 +2627,9 @@ impl State {
             Some((index, shadow)) => (*index, address.zip(shadow.clone())),
             None => {
                 let shadow = address.and_then(|a| crate::shadow::find(a, 1).map(|s| (a, s)));
-                let Some(index) = host.dynamic(1).or_else(|| {
-                    crate::host::settle_for_fence();
-                    host.dynamic(1)
-                }) else {
+                let Some(index) = self.take_dynamic(key.0, host, 1) else {
                     return false;
                 };
-                self.dynamic.push((key.0, host.id(), index, 1));
                 self.root_srv_slots
                     .insert(key, (index, shadow.as_ref().map(|(_, s)| s.clone())));
                 match &shadow {
@@ -4959,18 +5011,13 @@ impl State {
                 made.push((slot, first * 32));
                 continue;
             }
-            let Some(first) = host.dynamic(n).or_else(|| {
-                crate::host::settle_for_fence();
-                host.dynamic(n)
-            }) else {
+            let Some(first) = self.take_dynamic(std::ptr::from_ref(heap) as usize, host, n) else {
                 // No room: the draw must not run with the title's own
                 // offsets (slots never made for it); `bind` drops it.
                 made.push((slot, u32::MAX));
                 continue;
             };
             self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new() });
-            self.dynamic
-                .push((std::ptr::from_ref(heap) as usize, host.id(), first, n));
             // The title's own slots of this table: what the draw reads of
             // them it brings up to date here, in the dynamic slots.
             let title_first = heap.index(table).filter(|first| first + n <= host.count());
@@ -6309,6 +6356,35 @@ fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::{descriptor_heap_bindings, staging_budget_per_frame};
+
+    /// A list's tables lie one after the other in the run it took ahead; a
+    /// table longer than the run is taken alone; the run is let go with the
+    /// list's other slots.
+    #[test]
+    fn a_lists_tables_share_the_run_it_took_ahead() {
+        let Some(host) = crate::descriptor::host::HostHeap::new(false, 4) else {
+            return; // no host GPU
+        };
+        let run = super::dynamic_ahead();
+        if run < 16 {
+            return; // LONGROAD_DYNAMIC_AHEAD set low
+        }
+        let free = host.dynamic_room().0;
+        let mut state = super::State::default();
+        let a = state.take_dynamic(1, &host, 3).unwrap();
+        let b = state.take_dynamic(1, &host, 5).unwrap();
+        assert_eq!(b, a + 3);
+        assert_eq!(host.dynamic_room().0, free - run);
+        let c = state.take_dynamic(1, &host, run + 1).unwrap();
+        assert!(c >= a + run);
+        assert_eq!(host.dynamic_room().0, free - 2 * run - 1);
+        // Another heap: a run of its own.
+        let d = state.take_dynamic(2, &host, 1).unwrap();
+        assert!(d >= c + run + 1);
+        assert_eq!(state.dynamic.len(), 3);
+        state.tables_done();
+        assert!(state.ahead.is_none() && state.dynamic.is_empty());
+    }
 
     #[test]
     fn descriptor_bindings_omit_empty_slots_and_preserve_heap_order() {

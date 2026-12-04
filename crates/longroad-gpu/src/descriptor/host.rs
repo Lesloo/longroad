@@ -2328,6 +2328,22 @@ impl HostHeap {
     /// `n` consecutive free dynamic slots (view heaps only), taken until
     /// [`HostHeap::release`]: the first's index.
     pub(crate) fn dynamic(&self, n: u32) -> Option<u32> {
+        self.take_run(n, true)
+    }
+
+    /// [`HostHeap::dynamic`] for a run a list takes ahead for its next tables
+    /// (`crate::draw::State::take_dynamic`): none free is not said, the list
+    /// asks for the table alone.
+    pub(crate) fn dynamic_ahead(&self, n: u32) -> Option<u32> {
+        self.take_run(n, false)
+    }
+
+    /// Dynamic slots free now, and in all.
+    pub(crate) fn dynamic_room(&self) -> (u32, u32) {
+        (self.free.load(std::sync::atomic::Ordering::Relaxed), self.dynamic)
+    }
+
+    fn take_run(&self, n: u32, say: bool) -> Option<u32> {
         if self.sampler || n == 0 || n > self.dynamic {
             return None;
         }
@@ -2364,6 +2380,9 @@ impl HostHeap {
         let Some(first) = found else {
             if enough {
                 self.too_long.fetch_min(n as u32, std::sync::atomic::Ordering::Relaxed);
+            }
+            if !say {
+                return None;
             }
             static REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let times = REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
@@ -3672,32 +3691,38 @@ impl HostHeap {
                 views.made.clear();
             }
             let twins = self.twins.get(index as usize).is_some();
-            if !views.made.contains_key(&words) {
-                let view = super::view_at(words[1], words[2])?;
-                let at = 2 * views.made.len() as u32;
-                // (A constant buffer's bytes are copied for each draw; an RTAS
-                // view's host GPU VA may change after a TLAS build in the same list.)
-                if at >= ListViews::SLOTS
-                    || matches!(view, View::Constant(..))
-                    || tlas_view_va(&view).is_some()
-                {
-                    return None;
+            // One look-up of the record, not two (`contains_key`, then the index): every
+            // slot of a table made from records asks (2026-12-04, WPR wpr-st-1).
+            let (start, step, len) = (views.start, views.step, views.made.len());
+            let slot = |i: u32| ListViews::slot_at(start, step, i);
+            let made = match views.made.entry(words) {
+                std::collections::hash_map::Entry::Occupied(known) => known.into_mut(),
+                std::collections::hash_map::Entry::Vacant(new) => {
+                    let view = super::view_at(words[1], words[2])?;
+                    let at = 2 * len as u32;
+                    // (A constant buffer's bytes are copied for each draw; an RTAS
+                    // view's host GPU VA may change after a TLAS build in the same list.)
+                    if at >= ListViews::SLOTS
+                        || matches!(view, View::Constant(..))
+                        || tlas_view_va(&view).is_some()
+                    {
+                        return None;
+                    }
+                    let twin = twinned(&view);
+                    let kept = make_twinned(&view, slot(at), Some(slot(at + 1)))?;
+                    let stride_word = view_stride_word(&view);
+                    let listed = Listed {
+                        kind: crate::draw::view_kind(&view),
+                        texture: is_texture_view(&view),
+                        ready: (0, 0, false),
+                        tabled: None,
+                    };
+                    new.insert(ListView { view, at, twin, stride_word, kept, listed })
                 }
-                let twin = twinned(&view);
-                let kept = make_twinned(&view, views.slot(at), Some(views.slot(at + 1)))?;
-                let stride_word = view_stride_word(&view);
-                let listed = Listed {
-                    kind: crate::draw::view_kind(&view),
-                    texture: is_texture_view(&view),
-                    ready: (0, 0, false),
-                    tabled: None,
-                };
-                views.made.insert(words, ListView { view, at, twin, stride_word, kept, listed });
-            }
-            let made = &views.made[&words];
-            self.copy_from(index, views.slot(made.at));
+            };
+            self.copy_from(index, slot(made.at));
             if made.twin && twins {
-                self.copy_from(self.raw + index, views.slot(made.at + 1));
+                self.copy_from(self.raw + index, slot(made.at + 1));
                 self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
             } else {
                 self.clear_twin(index);
@@ -3750,9 +3775,12 @@ impl HostHeap {
         }
     }
 
-    /// The raw twin of slot `index` is a null view again.
+    /// The raw twin of slot `index` is a null view again. (Looked at before
+    /// it is written: most are null already, and a swap takes the cache line
+    /// to write it, 2026-12-04.)
     fn clear_twin(&self, index: u32) {
         if let Some(made) = self.twins.get(index as usize)
+            && made.load(std::sync::atomic::Ordering::Relaxed)
             && made.swap(false, std::sync::atomic::Ordering::Relaxed)
         {
             null_buffer_view(self.at(self.raw + index));
@@ -7320,7 +7348,8 @@ struct ListView {
 /// copies its descriptor.
 struct ListViews {
     recording: u64,
-    heap: ID3D12DescriptorHeap,
+    /// Held: the slots are its.
+    _heap: ID3D12DescriptorHeap,
     step: usize,
     start: usize,
     made: std::collections::HashMap<[u32; 3], ListView, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
@@ -7343,13 +7372,15 @@ impl ListViews {
                 .ok()?;
             let step = host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
             let start = heap.GetCPUDescriptorHandleForHeapStart().ptr;
-            Some(ListViews { recording: 0, heap, step, start, made: Default::default() })
+            Some(ListViews { recording: 0, _heap: heap, step, start, made: Default::default() })
         }
     }
 
-    fn slot(&self, i: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
-        debug_assert!(i < Self::SLOTS && !windows::core::Interface::as_raw(&self.heap).is_null());
-        D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.start + i as usize * self.step }
+    /// Slot `i` of the heap that starts at `start`, `step` bytes a slot (the
+    /// fields, apart from the map that [`HostHeap::make_listed`] holds).
+    fn slot_at(start: usize, step: usize, i: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+        debug_assert!(i < Self::SLOTS && start != 0);
+        D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start + i as usize * step }
     }
 }
 

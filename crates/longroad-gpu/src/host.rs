@@ -499,7 +499,6 @@ pub(crate) fn retire<T: 'static>(object: T) {
         drop(object);
         return;
     }
-    RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
     retire_later(started, Retired::Any(Box::new(object)));
 }
 
@@ -512,7 +511,6 @@ pub(crate) fn retire_resource(object: ID3D12Resource) {
         drop(object);
         return;
     }
-    RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
     retire_later(started, Retired::Resource(object));
 }
 
@@ -521,12 +519,18 @@ pub(crate) fn retire_resource(object: ID3D12Resource) {
 /// ~200 ms a second each in `retire_resource` and on its one lock (every slot of a draw's table written
 /// anew retires what it showed). A batch goes in under one lock; an object retired later than it could be is
 /// only dropped later ([`bury`] takes the queue in order and stops at the first one not due).
+///
+/// [`RETIREMENTS`]' count of these goes up as they go in (a batch at a time): one counter that every
+/// list-translating thread added 1 to for each slot of a table written anew was a cache line they all
+/// fought over (2026-12-04, WPR wpr-st-1: `keep_ref`, where `retire_resource` is inlined, ~100 ms a
+/// second of each of the six, its own most of any function).
 fn retire_later(started: u64, what: Retired) {
     const BATCH: usize = 64;
     struct Local(Vec<(u64, Retired)>);
     impl Drop for Local {
         fn drop(&mut self) {
             if !self.0.is_empty() {
+                RETIREMENTS[1].fetch_add(self.0.len() as u64, Ordering::Relaxed);
                 RETIRED.lock().unwrap_or_else(|e| e.into_inner()).extend(self.0.drain(..));
             }
         }
@@ -534,6 +538,7 @@ fn retire_later(started: u64, what: Retired) {
     thread_local! { static LOCAL: std::cell::RefCell<Local> = const { std::cell::RefCell::new(Local(Vec::new())) }; }
     static ON: OnceLock<bool> = OnceLock::new();
     if !*ON.get_or_init(|| std::env::var_os("LONGROAD_RETIRE_BATCH").is_none_or(|v| v != "0")) {
+        RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
         RETIRED.lock().unwrap_or_else(|e| e.into_inner()).push_back((started, what));
         return;
     }
@@ -542,11 +547,13 @@ fn retire_later(started: u64, what: Retired) {
         let mut local = local.borrow_mut();
         local.0.push((started, what.take().expect("once")));
         if local.0.len() >= BATCH {
+            RETIREMENTS[1].fetch_add(local.0.len() as u64, Ordering::Relaxed);
             RETIRED.lock().unwrap_or_else(|e| e.into_inner()).extend(local.0.drain(..));
         }
     });
     // (The thread is ending: straight in.)
     if kept.is_err() && let Some(what) = what {
+        RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
         RETIRED.lock().unwrap_or_else(|e| e.into_inner()).push_back((started, what));
     }
 }
@@ -1179,6 +1186,21 @@ pub(crate) fn warp_adapter() -> windows::core::Result<IDXGIAdapter> {
 
 #[cfg(test)]
 mod tests {
+    /// Eight bytes a round: keys of three words still differ, and so do byte
+    /// strings that differ only by a zero byte at the end.
+    #[test]
+    fn address_hash_tells_word_keys_and_lengths_apart() {
+        use std::hash::{BuildHasher, Hasher};
+        let made = std::hash::BuildHasherDefault::<super::AddressHash>::default();
+        let keys = [[1u32, 2, 3], [1, 2, 4], [2, 1, 3], [0, 0, 0], [0, 0, 1], [3, 2, 1]];
+        let hashes: std::collections::HashSet<u64> = keys.iter().map(|k| made.hash_one(k)).collect();
+        assert_eq!(hashes.len(), keys.len());
+        let (mut x, mut y) = (super::AddressHash::default(), super::AddressHash::default());
+        x.write(b"ab");
+        y.write(&[b'a', b'b', 0]);
+        assert_ne!(x.finish(), y.finish());
+    }
+
     /// A list of ours is found by its name, with the debug layer's note or not.
     #[cfg(feature = "diagnostics")]
     #[test]
@@ -9021,9 +9043,20 @@ impl std::hash::Hasher for AddressHash {
     fn finish(&self) -> u64 {
         self.0
     }
+    /// Eight bytes a round (2026-12-04): a `[u32; 3]` key (`ListViews`, asked for every slot of a table
+    /// made from a record) went in as its 12 bytes one round each, 22 ms a second of each list-translating
+    /// thread in `core::array::hash` (WPR wpr-st-1).
     fn write(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.write_usize(usize::from(b));
+        let mut words = bytes.chunks_exact(8);
+        for w in &mut words {
+            self.write_u64(u64::from_le_bytes(w.try_into().expect("eight bytes")));
+        }
+        let rest = words.remainder();
+        if !rest.is_empty() {
+            let mut w = [0u8; 8];
+            w[..rest.len()].copy_from_slice(rest);
+            // (The length apart from the bytes: two bytes, and the same two and a zero byte, differ.)
+            self.write_u64(u64::from_le_bytes(w) ^ ((rest.len() as u64) << 61));
         }
     }
     fn write_usize(&mut self, n: usize) {
