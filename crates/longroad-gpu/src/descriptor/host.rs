@@ -3661,6 +3661,11 @@ impl HostHeap {
         let Some(at) = first.checked_sub(self.count) else {
             return;
         };
+        // While they are still the list's (no other thread can take them):
+        // the views of what the list held go before it lets go of that.
+        if list_keeps() {
+            self.null_run(first, n.min(self.dynamic.saturating_sub(at)));
+        }
         let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
         let end = (at + n).min(self.dynamic) as usize;
         if let Some(slots) = guard.1.get_mut(at as usize..end) {
@@ -3687,10 +3692,21 @@ impl HostHeap {
     /// made one, else as [`HostHeap::make_at`] does, and keeps that
     /// ([`ListViews`]). What is known of the record in this recording;
     /// `None` (the slot is not made): not a view kept so.
-    pub(crate) fn make_listed(&self, recording: u64, words: [u32; 3], index: u32) -> Option<Listed> {
+    ///
+    /// `held`: what the list holds until its tables' slots are given back
+    /// ([`list_keeps`]; `crate::draw::State::tables_done`). Given, a view made
+    /// for the recording goes in once, and the slot holds nothing of its own.
+    pub(crate) fn make_listed(
+        &self,
+        held: Option<&mut Vec<std::sync::Arc<ID3D12Resource>>>,
+        recording: u64,
+        words: [u32; 3],
+        index: u32,
+    ) -> Option<Listed> {
         if self.sampler {
             return None;
         }
+        let mut held = held;
         LIST_VIEWS.with(|views| {
             let mut views = views.borrow_mut();
             if views.is_none() {
@@ -3729,6 +3745,12 @@ impl HostHeap {
                         tabled: None,
                     };
                     let kept = kept.map(std::sync::Arc::new);
+                    // Made for this recording only (the map is emptied when
+                    // the recording changes), so once for the list.
+                    if let (Some(held), Some(kept)) = (held.as_deref_mut(), &kept) {
+                        held.push(kept.clone());
+                        list_keeps_count(HELD);
+                    }
                     new.insert(ListView { view, at, twin, stride_word, kept, listed })
                 }
             };
@@ -3740,13 +3762,69 @@ impl HostHeap {
                 self.clear_twin(index);
             }
             self.write_stride(index, made.stride_word);
-            if slot_shared() {
+            if held.is_some() {
+                list_keeps_count(SLOTS);
+                self.unhold(index);
+            } else if slot_shared() {
                 self.keep_shared(index, made.kept.as_ref());
             } else {
                 self.keep_ref(index, made.kept.as_deref());
             }
             Some(made.listed)
         })
+    }
+
+    /// Slot `index` holds nothing of its own any more: what it held from
+    /// another use is retired, as [`HostHeap::keep`] retires what a slot held
+    /// before. Only the slot's raw pointer is looked at when it holds nothing
+    /// already, as the slots lists' tables take again and again do.
+    fn unhold(&self, index: u32) {
+        let Some(hint) = self.kept_raw.get(index as usize) else {
+            return;
+        };
+        if hint.load(std::sync::atomic::Ordering::Acquire) == 0 {
+            return;
+        }
+        let Some(slot) = self.kept.get(index as usize) else {
+            return;
+        };
+        let old = {
+            let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
+            hint.store(0, std::sync::atomic::Ordering::Release);
+            slot.take()
+        };
+        if let Some(old) = old {
+            list_keeps_count(UNHELD);
+            old.retire();
+        }
+    }
+
+    /// Makes the dynamic slots `first..first + n` (and their raw twins) null
+    /// views ([`list_keeps`]: as they are given back, before the list lets go
+    /// of what they showed). One copy a run of [`NULL_RUN`] slots from a heap
+    /// of null views the card does not see.
+    fn null_run(&self, first: u32, n: u32) {
+        if self.sampler || n == 0 {
+            return;
+        }
+        let (Some(host), Some(nulls)) = (host(), null_views()) else {
+            return;
+        };
+        let mut done = 0;
+        while done < n {
+            let k = (n - done).min(NULL_RUN);
+            // SAFETY: slots of our heap this list still has; a heap of ours of
+            // NULL_RUN null views.
+            unsafe {
+                host.device
+                    .CopyDescriptorsSimple(k, self.cpu(first + done), nulls, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+            };
+            done += k;
+        }
+        for index in first..first + n {
+            self.clear_twin(index);
+        }
+        list_keeps_add(NULLED, u64::from(n));
     }
 
     /// As [`HostHeap::copy_to`], from the slot `from`, which the card does not
@@ -4971,6 +5049,122 @@ impl Hold {
 fn slot_shared() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("LONGROAD_SLOT_SHARED").is_some_and(|v| v == "1"))
+}
+
+/// Whether a list holds what the views its tables' slots are made from show,
+/// once a view and recording, instead of each slot holding a reference of its
+/// own (`LONGROAD_LIST_KEEPS=1`; off unless set).
+///
+/// The list (`crate::draw::State`) holds them until its submission has run
+/// and its tables' dynamic slots are given back
+/// (`crate::draw::State::tables_done`). There the slots become null views
+/// first ([`HostHeap::null_run`], before another list can take them), then
+/// what the list held is retired, not dropped: a shader that picks a slot by
+/// a wrongly computed index, in a submission still running, reads what the
+/// slot showed until that has finished (the page fault of session n02 was
+/// such a read of memory let go, which is why slots hold what they show), and
+/// after the null view, nothing. A slot made so holds nothing of its own;
+/// what it held from another use is retired as before ([`HostHeap::unhold`]).
+/// 2026-12-04, WPR wpr-st-1: the six list-translating threads spent ~0.9 s a
+/// second in `keep_ref` (0.6 its own: a slot's lock and raw pointer, cold
+/// lines for the dynamic slots each table takes anew; 0.27 the AddRefs on
+/// resources all six share), ~0.7 of it from `make_listed`.
+pub(crate) fn list_keeps() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LONGROAD_LIST_KEEPS").is_some_and(|v| v == "1"))
+}
+
+/// Slots [`HostHeap::null_run`] makes null in one copy.
+const NULL_RUN: u32 = 256;
+
+/// The first of [`NULL_RUN`] null views in a heap the card does not see
+/// ([`HostHeap::null_run`] copies from it).
+fn null_views() -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
+    struct Nulls {
+        start: usize,
+        _heap: ID3D12DescriptorHeap,
+    }
+    // SAFETY: descriptor heaps are free-threaded; this one is only read once
+    // it is made.
+    unsafe impl Send for Nulls {}
+    // SAFETY: as above.
+    unsafe impl Sync for Nulls {}
+    static NULLS: std::sync::OnceLock<Option<Nulls>> = std::sync::OnceLock::new();
+    NULLS
+        .get_or_init(|| {
+            let host = host()?;
+            // SAFETY: plain object creation; slots of that heap.
+            unsafe {
+                let heap: ID3D12DescriptorHeap = host
+                    .device
+                    .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                        Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                        NumDescriptors: NULL_RUN,
+                        ..Default::default()
+                    })
+                    .ok()?;
+                let step = host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+                let start = heap.GetCPUDescriptorHandleForHeapStart().ptr;
+                for i in 0..NULL_RUN as usize {
+                    null_view(D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start + i * step });
+                }
+                Some(Nulls { start, _heap: heap })
+            }
+        })
+        .as_ref()
+        .map(|n| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: n.start })
+}
+
+/// Since the last frame line ([`list_keeps_line`]): views a list held, slots
+/// made with nothing of their own to hold, slots that let go of what they
+/// held from another use, and slots made null as they were given back.
+static LIST_KEEPS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+const HELD: usize = 0;
+const SLOTS: usize = 1;
+const UNHELD: usize = 2;
+const NULLED: usize = 3;
+
+thread_local! {
+    /// This thread's [`LIST_KEEPS`] not added yet (added every 1024 slots):
+    /// one counter all six list threads added to for each slot would be a
+    /// cache line they fight over.
+    static LIST_KEEPS_MINE: std::cell::Cell<[u64; 4]> = const { std::cell::Cell::new([0; 4]) };
+}
+
+fn list_keeps_count(i: usize) {
+    list_keeps_add(i, 1);
+}
+
+fn list_keeps_add(i: usize, n: u64) {
+    let _ = LIST_KEEPS_MINE.try_with(|c| {
+        let mut mine = c.get();
+        mine[i] += n;
+        if mine[SLOTS] + mine[NULLED] >= 1024 {
+            for (k, v) in mine.iter().enumerate() {
+                if *v > 0 {
+                    LIST_KEEPS[k].fetch_add(*v, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            mine = [0; 4];
+        }
+        c.set(mine);
+    });
+}
+
+/// The frame line of [`list_keeps`].
+pub(crate) fn list_keeps_line(frames: f64) {
+    if !list_keeps() {
+        return;
+    }
+    let [held, slots, unheld, nulled] =
+        [HELD, SLOTS, UNHELD, NULLED].map(|i| LIST_KEEPS[i].swap(0, std::sync::atomic::Ordering::Relaxed));
+    tracing::info!(
+        "views held by their list, not by each slot (LONGROAD_LIST_KEEPS=1): {:.0} slots made per frame holding nothing of their own, {:.0} views held by lists, {:.1} slots let go of what another use held, {:.0} slots made null as they were given back",
+        slots as f64 / frames,
+        held as f64 / frames,
+        unheld as f64 / frames,
+        nulled as f64 / frames
+    );
 }
 
 /// A structured buffer view (`first`, `count` elements of `stride` bytes,
@@ -7573,12 +7767,34 @@ mod tests {
         let mut slot_mem = [0u32; 8];
         crate::descriptor::record(slot_mem.as_mut_ptr() as u64, u16x4);
         let rec = [slot_mem[0], slot_mem[1], slot_mem[2]];
-        assert!(heap.make_listed(0x1234, rec, s0).is_some());
+        assert!(heap.make_listed(None, 0x1234, rec, s0).is_some());
         assert_eq!(read_stride(s0), 8 | VIEW_INTEGER);
         heap.make_null(s0 + 3);
         assert_eq!(read_stride(s0 + 3), 0);
-        assert!(heap.make_listed(0x1234, rec, s0 + 3).is_some());
+        assert!(heap.make_listed(None, 0x1234, rec, s0 + 3).is_some());
         assert_eq!(read_stride(s0 + 3), 8 | VIEW_INTEGER);
+        let held_raw = |slot: u32| heap.kept_raw[slot as usize].load(std::sync::atomic::Ordering::Acquire);
+        // Made without a list holding the view, each slot holds it.
+        assert_ne!(held_raw(s0), 0);
+
+        // With the list holding what the view shows (`LONGROAD_LIST_KEEPS=1`):
+        // once a recording, and the slots hold nothing of their own (what
+        // one held before is let go).
+        let mut held = Vec::new();
+        assert!(heap.make_listed(Some(&mut held), 0x5678, rec, s0).is_some());
+        assert!(heap.make_listed(Some(&mut held), 0x5678, rec, s0 + 3).is_some());
+        assert_eq!(held.len(), 1);
+        assert_eq!((held_raw(s0), held_raw(s0 + 3)), (0, 0));
+        assert!(heap.kept[s0 as usize].lock().unwrap().is_none());
+        assert_eq!(read_stride(s0 + 3), 8 | VIEW_INTEGER);
+        // A new recording holds it again.
+        assert!(heap.make_listed(Some(&mut held), 0x5679, rec, s0).is_some());
+        assert_eq!(held.len(), 2);
+        // Given back: null views (no twins left shown).
+        heap.null_run(s0, 4);
+        for k in 0..4 {
+            assert!(heap.twins.get((s0 + k) as usize).is_none_or(|t| !t.load(std::sync::atomic::Ordering::Relaxed)));
+        }
     }
 }
 

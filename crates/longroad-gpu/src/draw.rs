@@ -574,6 +574,10 @@ pub(crate) struct State {
     recording: u64,
     /// See [`State::rebinds`].
     rebinds: [u64; 2],
+    /// What the views this list's tables' slots were made from show
+    /// (`crate::descriptor::host::list_keeps`, `LONGROAD_LIST_KEEPS=1`): held
+    /// until the slots are given back and made null, then retired.
+    held: Vec<std::sync::Arc<ID3D12Resource>>,
 }
 
 impl Drop for State {
@@ -581,6 +585,7 @@ impl Drop for State {
         for &(heap, id, first, n) in &self.dynamic {
             crate::descriptor::release_dynamic(heap, id, first, n);
         }
+        self.let_go_held();
     }
 }
 
@@ -603,6 +608,8 @@ impl State {
         for (heap, id, first, n) in self.dynamic.drain(..) {
             crate::descriptor::release_dynamic(heap, id, first, n);
         }
+        // (After the slots that showed it were made null, giving them back.)
+        self.let_go_held();
         // (Given back with the rest.)
         self.ahead = None;
         self.fresh_tables.clear();
@@ -610,6 +617,16 @@ impl State {
         self.root_srv_slots.clear();
         self.root_uav_slots.clear();
         self.tables_gone = true;
+    }
+
+    /// What the list held for its tables' slots ([`State::held`]) is let go
+    /// once the submissions running now have finished: one of them may still
+    /// read a slot that showed it, by an index computed wrongly, before the
+    /// slot was made null.
+    fn let_go_held(&mut self) {
+        if !self.held.is_empty() {
+            crate::host::retire(std::mem::take(&mut self.held));
+        }
     }
 
     /// `n` consecutive dynamic slots of `host` (of the title heap `heap`) for
@@ -5046,7 +5063,12 @@ impl State {
                 // and nothing more if nothing changed in the list since.
                 if list_views
                     && let Some(words) = crate::descriptor::record_at(table + u64::from(k) * 32)
-                    && let Some(mut listed) = host.make_listed(recording, words, index)
+                    && let Some(mut listed) = host.make_listed(
+                        crate::descriptor::host::list_keeps().then_some(&mut self.held),
+                        recording,
+                        words,
+                        index,
+                    )
                 {
                     let kind = group
                         .entry(k)
