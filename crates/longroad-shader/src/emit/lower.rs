@@ -1385,7 +1385,7 @@ fn own_bits_on() -> bool {
 /// wave, the view heap's limit, where the raw twins of its views start, and
 /// what it writes for the console's own hardware.
 pub fn host_settings() -> [u32; 4] {
-    [host_max_wave(), super::shader::view_heap_limit(), super::shader::raw_views(), host_rdna()]
+    [host_max_wave(), super::shader::view_heap_limit(), super::shader::raw_views(), host_key()]
 }
 
 static HOST_RDNA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -1409,6 +1409,48 @@ pub(super) fn host_rdna() -> u32 {
         return bits;
     }
     if HOST_RDNA.load(std::sync::atomic::Ordering::Relaxed) { super::rdna_float() } else { 0 }
+}
+
+static HOST_NVIDIA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Tells the translator that the host's shaders run on NVIDIA hardware
+/// ([`super::host_float`]: its forms were checked on such cards only).
+pub fn set_host_nvidia(on: bool) {
+    HOST_NVIDIA.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`float_forms`] alone (the wave code still sees
+    /// [`host_rdna`]), for its thread only.
+    pub(super) static TEST_FORMS: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+/// Which of [`super::rdna`]'s float forms are written on this host: an RDNA
+/// host's ([`host_rdna`]), else on an NVIDIA host those `LONGROAD_HOST_FLOAT`
+/// asks for ([`super::host_float`]), else none. Only the float instructions
+/// ask this; the wave code asks [`host_rdna`] whether the host is RDNA.
+pub(super) fn float_forms() -> u32 {
+    #[cfg(test)]
+    if let Some(bits) = TEST_FORMS.get() {
+        return bits;
+    }
+    let rdna = host_rdna();
+    if rdna != 0 {
+        rdna
+    } else if HOST_NVIDIA.load(std::sync::atomic::Ordering::Relaxed) {
+        super::host_float()
+    } else {
+        0
+    }
+}
+
+/// What the cache keys on of the host's float forms: an RDNA host's bits as
+/// before, NVIDIA's [`super::host_float`] bits above them (0 when off, so a
+/// cache made without them still serves).
+pub(super) fn host_key() -> u32 {
+    let rdna = host_rdna();
+    if rdna != 0 { rdna } else { float_forms() << 8 }
 }
 
 /// The refusal of a first half of an interpolation whose result is read
@@ -4273,7 +4315,7 @@ impl<'a> Lower<'a> {
     fn max_min(&mut self, max: bool, a: V, b: V) -> V {
         let c = self.cur;
         let r = self.binary(if max { 35 } else { 36 }, a, b);
-        if host_rdna() & super::rdna::MAX_MIN != 0 {
+        if float_forms() & super::rdna::MAX_MIN != 0 {
             return r;
         }
         // A constant whose magnitude bits are not all zero: the two are never
@@ -4419,7 +4461,7 @@ impl<'a> Lower<'a> {
     fn med3(&mut self, a: V, b: V, third: V) -> V {
         let c = self.cur;
         // Between two constants in order: the lower one for a NaN either way.
-        if host_rdna() & super::rdna::MED3 != 0 {
+        if float_forms() & super::rdna::MED3 != 0 {
             let k = [a, b, third].map(|x| self.s.m.float_k(x));
             let ordered = match k {
                 [None, Some(x), Some(y)] => Some((a, b, third, x, y)),
@@ -4521,7 +4563,7 @@ impl<'a> Lower<'a> {
     fn fract(&mut self, a: V, threshold: f32, below_one: f32) -> V {
         let c = self.cur;
         let r = self.unary(22, a);
-        if host_rdna() & super::rdna::FRACT != 0 && below_one == f32::from_bits(0x3F7F_FFFF) {
+        if float_forms() & super::rdna::FRACT != 0 && below_one == f32::from_bits(0x3F7F_FFFF) {
             return r;
         }
         let limit = self.s.m.f32(threshold.to_bits());
@@ -4611,7 +4653,8 @@ impl<'a> Lower<'a> {
     /// `0 × anything = 0`, as in D3D9.
     fn legacy_mul(&mut self, a: V, b: V) -> V {
         let c = self.cur;
-        if host_rdna() & super::rdna::LEGACY != 0 {
+        let bits = float_forms();
+        if bits & super::rdna::LEGACY != 0 {
             let m = self.s.m.bin(c, Bin::Mul, a, b);
             let zero = self.s.m.f32(0);
             // A product is not 0 only where one factor is 0 and the other an
@@ -4619,12 +4662,21 @@ impl<'a> Lower<'a> {
             // finite ones, and only where the finite one of two is 0.
             let (fa, fb) = (self.s.m.bounded(a, 12).is_some(), self.s.m.bounded(b, 12).is_some());
             let not_zero = |l: &Self, x: V| l.s.m.float_k(x).is_some_and(|k| k != 0.0 && k.is_finite());
-            if a == b || fa && fb || not_zero(self, a) || not_zero(self, b) {
+            // With the hardware's zero kept (`ZERO_SIGN`, NVIDIA's forms,
+            // `LONGROAD_HOST_FLOAT`): +0 exactly where a factor is 0, asked of
+            // the factors and not of the product (a product of two numbers
+            // that are not 0 may round to -0, and stays -0 as on the console);
+            // so no plain product of two finite factors (0 times -1 is -0).
+            // A value times itself is never -0. (HUAXIANs/VIctory-RTX 7ef45ba4.)
+            let exact = bits & super::rdna::ZERO_SIGN != 0;
+            if a == b || !exact && (fa && fb || not_zero(self, a) || not_zero(self, b)) {
                 return m;
             }
             let asked = match (fa, fb) {
-                (true, _) => a,
-                (_, true) => b,
+                _ if exact && not_zero(self, a) => b,
+                _ if exact && not_zero(self, b) => a,
+                (true, _) if !exact => a,
+                (_, true) if !exact => b,
                 _ => {
                     let (a, b) = (self.unary(6, a), self.unary(6, b));
                     self.binary(36, a, b)
