@@ -669,9 +669,37 @@ static HUB: LazyLock<&'static Hub> = LazyLock::new(|| Hub::start(host()));
 type This = *const Object;
 type Out = *mut *const c_void;
 
+/// The thread that called `GameInputCreate`. [`trace_call`] follows that
+/// thread's later calls into this module after the create returns, so a
+/// log shows how far it got.
+static CREATE_THREAD: Mutex<Option<ThreadId>> = Mutex::new(None);
+/// Calls of that thread still left in the trace budget.
+static TRACE_BUDGET: AtomicU64 = AtomicU64::new(40);
+
+/// Logs one call of the `GameInputCreate` thread, while its budget lasts.
+/// Only calls into this module can be seen: every other import binds
+/// straight to its implementation or the host at load time, so there is no
+/// call-time choke point to follow the thread further.
+fn trace_call(name: impl std::fmt::Display) {
+    let thread = std::thread::current().id();
+    if *lock(&CREATE_THREAD) != Some(thread) {
+        return;
+    }
+    // Spend one line of the budget, if any is left.
+    if TRACE_BUDGET
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+        .is_err()
+    {
+        return;
+    }
+    tracing::info!(call = %name, thread = ?thread, "gameinput call after the create");
+}
+
 /// The DLL's only export (ordinal 1): the input object, static and shared.
 pub extern "system" fn GameInputCreate(out: *mut This) -> HRESULT {
-    tracing::info!("GameInputCreate");
+    let thread = std::thread::current().id();
+    *lock(&CREATE_THREAD) = Some(thread);
+    tracing::info!(thread = ?thread, "GameInputCreate");
     if out.is_null() {
         return E_INVALIDARG;
     }
@@ -708,15 +736,18 @@ fn hand(out: Out, reading: Option<&Ref>) -> HRESULT {
 }
 
 extern "system" fn no_interface(_: *const c_void, _iid: *const c_void, out: Out) -> HRESULT {
+    trace_call("no_interface");
     tracing::warn!("input QueryInterface not implemented");
     fail(out, E_NOINTERFACE)
 }
 /// The input object and devices live as long as the process.
 extern "system" fn add_ref(_: *const c_void) -> u32 {
+    trace_call("add_ref");
     1
 }
 
 extern "system" fn timestamp(_: This) -> u64 {
+    trace_call("timestamp");
     now()
 }
 
@@ -726,6 +757,7 @@ extern "system" fn current_reading(
     device: *const Device,
     out: Out,
 ) -> HRESULT {
+    trace_call("current_reading");
     let hub = hub(this);
     let state = hub.state();
     let newest = |i: usize| {
@@ -809,6 +841,7 @@ extern "system" fn next_reading(
     device: *const Device,
     out: Out,
 ) -> HRESULT {
+    trace_call("next_reading");
     relative(this, reference, kind, device, out, true)
 }
 extern "system" fn previous_reading(
@@ -818,6 +851,7 @@ extern "system" fn previous_reading(
     device: *const Device,
     out: Out,
 ) -> HRESULT {
+    trace_call("previous_reading");
     relative(this, reference, kind, device, out, false)
 }
 /// The device's reading at `time`, among those still kept.
@@ -827,6 +861,7 @@ extern "system" fn temporal_reading(
     device: *const Device,
     out: Out,
 ) -> HRESULT {
+    trace_call("temporal_reading");
     let hub = hub(this);
     let Some(index) = hub.index(device) else {
         return fail(out, E_INVALIDARG);
@@ -857,6 +892,7 @@ extern "system" fn register_reading(
     _callback: *const c_void,
     out: *mut u64,
 ) -> HRESULT {
+    trace_call("register_reading");
     tracing::warn!("input reading callbacks are never called");
     token(out)
 }
@@ -875,6 +911,7 @@ extern "system" fn register_device(
     callback: Option<DeviceCallback>,
     out: *mut u64,
 ) -> HRESULT {
+    trace_call("register_device");
     let Some(callback) = callback else {
         return E_INVALIDARG;
     };
@@ -923,6 +960,7 @@ extern "system" fn register_other(
     _callback: *const c_void,
     out: *mut u64,
 ) -> HRESULT {
+    trace_call("register_other");
     token(out)
 }
 
@@ -932,12 +970,14 @@ fn forget(this: This, token: u64) {
     state.pending.retain(|e| e.registration.token != token);
 }
 extern "system" fn stop_callback(this: This, token: u64) {
+    trace_call("stop_callback");
     forget(this, token);
 }
 /// Stops the callback, then waits up to `timeout` µs for a call of it that
 /// is running; false on time-out, or from inside that callback (it cannot
 /// wait for itself), as documented. Either way it is never called again.
 extern "system" fn unregister_callback(this: This, token: u64, timeout: u64) -> bool {
+    trace_call("unregister_callback");
     forget(this, token);
     let hub = hub(this);
     let me = std::thread::current().id();
@@ -966,14 +1006,17 @@ extern "system" fn unregister_callback(this: This, token: u64, timeout: u64) -> 
 
 /// Dispatcher and aggregate device: no title of ours asks for them.
 extern "system" fn create_dispatcher(_: This, out: Out) -> HRESULT {
+    trace_call("create_dispatcher");
     tracing::warn!("input dispatcher not implemented");
     fail(out, E_NOTIMPL)
 }
 extern "system" fn create_aggregate(_: This, _kind: u32, out: Out) -> HRESULT {
+    trace_call("create_aggregate");
     tracing::warn!("aggregate input device not implemented");
     fail(out, E_NOTIMPL)
 }
 extern "system" fn find_by_id(this: This, id: *const [u8; 32], out: Out) -> HRESULT {
+    trace_call("find_by_id");
     if id.is_null() || out.is_null() {
         return fail(out, E_INVALIDARG);
     }
@@ -992,6 +1035,7 @@ extern "system" fn find_by_id(this: This, id: *const [u8; 32], out: Out) -> HRES
 /// Lookup by object, platform handle or platform string: our devices have
 /// none of these.
 extern "system" fn find_device(_: This, _value: *const c_void, out: Out) -> HRESULT {
+    trace_call("find_device");
     fail(out, DEVICE_NOT_FOUND)
 }
 extern "system" fn enable_oem_device(
@@ -1001,9 +1045,12 @@ extern "system" fn enable_oem_device(
     _interface: u8,
     _collection: u8,
 ) -> HRESULT {
+    trace_call("enable_oem_device");
     S_OK
 }
-extern "system" fn set_focus_policy(_: This, _policy: u32) {}
+extern "system" fn set_focus_policy(_: This, _policy: u32) {
+    trace_call("set_focus_policy");
+}
 
 static INPUT: Table<22> = Table([
     no_interface as *const (),        // 0x00
@@ -1031,10 +1078,12 @@ static INPUT: Table<22> = Table([
 ]);
 
 extern "system" fn device_info(this: *const Device) -> *const DeviceInfo {
+    trace_call("device_info");
     // SAFETY: one of our devices.
     unsafe { &(*this).info }
 }
 extern "system" fn device_status(this: *const Device) -> u32 {
+    trace_call("device_status");
     // SAFETY: one of our devices.
     let device = unsafe { &*this };
     if device.hub().state().slots[device.index].connected {
@@ -1048,6 +1097,7 @@ extern "system" fn device_status(this: *const Device) -> u32 {
 // `Gamepad.Vibration`), which needs WinRT bindings this crate lacks outside
 // diagnostics builds; the title sends trigger levels in slot 0x50.
 extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
+    trace_call("set_rumble");
     // SAFETY: one of our devices.
     let device = unsafe { &*this };
     let one_pad = device.hub().one_pad;
@@ -1074,6 +1124,7 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     }
 }
 extern "system" fn unsupported<const SLOT: usize>(_: *const c_void) -> HRESULT {
+    trace_call(format_args!("unsupported+0x{SLOT:#x}"));
     tracing::warn!(
         slot = format_args!("{SLOT:#x}"),
         "input device method not implemented"
@@ -1110,9 +1161,11 @@ fn reading<'a>(this: *const Reading) -> &'a Reading {
     unsafe { &*this }
 }
 extern "system" fn reading_add_ref(this: *const Reading) -> u32 {
+    trace_call("reading_add_ref");
     reading(this).refs.fetch_add(1, Ordering::Relaxed) + 1
 }
 extern "system" fn reading_release(this: *const Reading) -> u32 {
+    trace_call("reading_release");
     let left = reading(this).refs.fetch_sub(1, Ordering::AcqRel) - 1;
     if left == 0 {
         // SAFETY: the last reference is gone; `Ref::new` boxed it.
@@ -1121,9 +1174,11 @@ extern "system" fn reading_release(this: *const Reading) -> u32 {
     left
 }
 extern "system" fn input_kind(this: *const Reading) -> u32 {
+    trace_call("input_kind");
     reading(this).kind()
 }
 extern "system" fn sequence_number(this: *const Reading, kind: u32) -> u64 {
+    trace_call("sequence_number");
     let reading = reading(this);
     if reading.kind() & kind != 0 {
         reading.sequence
@@ -1132,21 +1187,25 @@ extern "system" fn sequence_number(this: *const Reading, kind: u32) -> u64 {
     }
 }
 extern "system" fn reading_timestamp(this: *const Reading) -> u64 {
+    trace_call("reading_timestamp");
     reading(this).timestamp
 }
 extern "system" fn reading_device(this: *const Reading, out: *mut *const Device) {
+    trace_call("reading_device");
     if !out.is_null() {
         // SAFETY: checked non-null; devices need no reference.
         unsafe { out.write(reading(this).device) };
     }
 }
 extern "system" fn key_count(this: *const Reading) -> u32 {
+    trace_call("key_count");
     match &reading(this).value {
         Value::Keys(keys) => keys.len() as u32,
         _ => 0,
     }
 }
 extern "system" fn key_state(this: *const Reading, count: u32, out: *mut KeyState) -> u32 {
+    trace_call("key_state");
     let Value::Keys(keys) = &reading(this).value else {
         return 0;
     };
@@ -1159,6 +1218,7 @@ extern "system" fn key_state(this: *const Reading, count: u32, out: *mut KeyStat
     n as u32
 }
 extern "system" fn gamepad_state(this: *const Reading, out: *mut PadState) -> bool {
+    trace_call("gamepad_state");
     match &reading(this).value {
         Value::Pad(state) if !out.is_null() => {
             // SAFETY: checked non-null.
@@ -1169,6 +1229,7 @@ extern "system" fn gamepad_state(this: *const Reading, out: *mut PadState) -> bo
     }
 }
 extern "system" fn mouse_state(this: *const Reading, out: *mut MouseState) -> bool {
+    trace_call("mouse_state");
     if let Value::Mouse(state) = &reading(this).value && !out.is_null() {
         // SAFETY: the caller supplies room for one v0 mouse state.
         unsafe { out.write(*state) };
@@ -1178,6 +1239,7 @@ extern "system" fn mouse_state(this: *const Reading, out: *mut MouseState) -> bo
 }
 /// Kinds our devices do not have: no count, no state.
 extern "system" fn nothing(_: *const c_void) -> usize {
+    trace_call("nothing");
     0
 }
 

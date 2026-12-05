@@ -105,7 +105,16 @@ extern "system" fn add_provider(op: u32, data: *const ProviderData) -> HRESULT {
     // SAFETY: the async runtime passes valid provider data.
     let data = unsafe { &*data };
     match op {
-        BEGIN => xasync::XAsyncComplete(data.block, S_OK, size_of::<Handle>()),
+        BEGIN => {
+            xasync::XAsyncComplete(data.block, S_OK, size_of::<Handle>());
+            // Completion trace: the result the block completed with, and the
+            // handle the result branch below hands to the caller.
+            tracing::info!(
+                result = format_args!("{S_OK:#x}"),
+                handle = user() as u64,
+                "XUserAddAsync: the async block completed"
+            );
+        }
         GET_RESULT => return put(data.buffer.cast::<Handle>(), user()),
         _ => {}
     }
