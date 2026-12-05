@@ -313,6 +313,22 @@ if ($rt) {
     # Hardware ray tracing (DXR 1.1): the game's own ray-traced light, no stand-in ambient light.
     $set.LONGROAD_HW_RT = '1'; $set.LONGROAD_AMBIENT = '0'
 }
+# What longroad-settings.txt holds (what the F1 menu saved, and any switch added there by hand) goes over this
+# script's own choices above, as `longroad play` does it (play.rs settings: its defaults, then the file, then --set).
+# launch.ps1 applies the file first and -More (all of $set) after it, so until 2026-12-05 every switch set here won
+# over the file: a tester's LONGROAD_TEX_PARK=0, the way around the park's start failure on 12 GB cards, was undone
+# at every start, as was the F1 menu's LIGHT ESTIMATE with ray tracing on. An empty value unsets the switch. -More
+# given to this script still goes over the file.
+$savedFile = Join-Path $repo 'longroad-settings.txt'
+$savedOver = [System.Collections.Generic.List[string]]::new()
+if (Test-Path -LiteralPath $savedFile) {
+    foreach ($line in Get-Content -LiteralPath $savedFile) {
+        if ($line -notmatch '^\s*(LONGROAD_[A-Z0-9_]+)\s*=(.*)$' -or $Matches[1] -like 'LONGROAD_MENU_*') { continue }
+        $k = $Matches[1]; $v = $Matches[2].Trim()
+        if ($set.ContainsKey($k) -and "$($set[$k])" -ne $v) { $savedOver.Add("$k=$(if ($v) { $v } else { '(unset)' })") }
+        if ($v) { $set[$k] = $v } else { $set.Remove($k) }
+    }
+}
 foreach ($k in $More.Keys) { $set[$k] = $More[$k] }
 if ($ramGb -lt 24) { $notes.Add("$ramGb GB of RAM: the game itself uses 25-30 GB here; expect paging. Close other programs.") }
 elseif ($ramGb -lt 32) { $notes.Add("$ramGb GB of RAM: close other programs first (the game uses 25-30 GB).") }
@@ -356,7 +372,10 @@ foreach ($k in $PSBoundParameters.Keys) {
 $set.LONGROAD_MENU_PLAY = $MyInvocation.MyCommand.Path
 $set.LONGROAD_MENU_ARGS = $again -join ' '
 Say 'Restarts' 'through this script, with the same choices (warm-up restart, F1 SAVE AND RESTART)'
-if (Test-Path (Join-Path $repo 'longroad-settings.txt')) { Say 'F1 menu' 'your saved F1 choices apply on top (longroad-settings.txt)' }
+if (Test-Path (Join-Path $repo 'longroad-settings.txt')) {
+    Say 'F1 menu' 'your saved F1 choices apply on top (longroad-settings.txt)'
+    if ($savedOver.Count) { Say 'Saved over' ($savedOver -join ', ') }
+}
 foreach ($n in $notes) { Write-Host "  ! $n" -ForegroundColor Yellow }
 Write-Host ''
 if ($Check) { Write-Host '  (-Check: nothing started)'; Write-Host ''; exit 0 }
