@@ -12,7 +12,8 @@
 //!
 //! For textures of the kinds in `LONGROAD_TEXTURE_BACK` (comma-separated
 //! `<width>x<height>f<format>`; unset or `1`: the four water formats found by
-//! the upstream trace; `0`: none), a list in which shaders write one copies it
+//! the upstream trace and the 64x64 two-channel flow map; `0`: none), a list
+//! in which shaders write one copies it
 //! into a read-back buffer of ours when it closes, and once the list has run
 //! the texels are tiled into the texture's title memory in the console's
 //! layout, as the console's GPU would have left them.
@@ -259,7 +260,11 @@ fn kinds() -> &'static [(u64, u32, u32)] {
     }
     static KINDS: OnceLock<Vec<(u64, u32, u32)>> = OnceLock::new();
     KINDS.get_or_init(|| {
-        const DEFAULT: &str = "256x256f41,256x256f16,64x64f16,128x128f36";
+        // 64x64f50: the water's flow map, which the title's CPU code reads for the
+        // current in rivers and pools; left unwritten, it pushed the player and boats
+        // one way and they could drown (ReVIctory PR #84). 12-05 GTAVI-Bench A B B A
+        // (lr-rt4k): +0.58 fps, the same stills, so it costs nothing.
+        const DEFAULT: &str = "256x256f41,256x256f16,64x64f16,128x128f36,64x64f50";
         let list = match std::env::var("LONGROAD_TEXTURE_BACK").as_deref() {
             Ok("1") | Err(_) => DEFAULT.to_owned(),
             Ok(spec) => spec.to_owned(),
