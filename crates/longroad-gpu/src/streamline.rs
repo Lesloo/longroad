@@ -690,6 +690,52 @@ pub fn dlss_framegen_card(name: &str) -> bool {
     model.len() == 4 && (model.starts_with("40") || model.starts_with("50"))
 }
 
+/// The card the title will run on (`hardware_adapter`): its PCI vendor
+/// (0x10de NVIDIA, 0x1002 AMD, 0x8086 Intel) and its own memory, in bytes;
+/// `None` without a hardware adapter. `longroad play` sets what depends on
+/// them, as `scripts\play-longroad.ps1` does.
+pub fn adapter_vendor_memory() -> Option<(u32, u64)> {
+    let (adapter, _, own) = longroad_shader::emit::host::hardware_adapter()?;
+    // SAFETY: a plain DXGI query.
+    let desc = unsafe { adapter.GetDesc1() }.ok()?;
+    Some((desc.VendorId, own))
+}
+
+/// The processor's level-3 caches: one per die on a Ryzen with two CCDs
+/// (0: not known). Counted as `scripts\play-longroad.ps1` counts them, from
+/// `GetLogicalProcessorInformationEx`'s cache records.
+pub fn level3_caches() -> usize {
+    use windows_sys::Win32::System::SystemInformation::{GetLogicalProcessorInformationEx, RelationCache};
+    let mut len = 0u32;
+    // SAFETY: a size query.
+    unsafe { GetLogicalProcessorInformationEx(RelationCache, std::ptr::null_mut(), &mut len) };
+    if len == 0 {
+        return 0;
+    }
+    let mut buffer = vec![0u64; (len as usize).div_ceil(8)];
+    // SAFETY: into a buffer of the size asked for.
+    if unsafe { GetLogicalProcessorInformationEx(RelationCache, buffer.as_mut_ptr().cast(), &mut len) } == 0 {
+        return 0;
+    }
+    let bytes = buffer.as_ptr().cast::<u8>();
+    let (mut at, mut caches) = (0usize, 0usize);
+    while at + 9 <= len as usize {
+        // SAFETY: inside the buffer. Each record starts with its relationship and its size (two
+        // u32s); a cache record's level is the byte after them.
+        let (relationship, size, level) = unsafe {
+            (bytes.add(at).cast::<u32>().read_unaligned(), bytes.add(at + 4).cast::<u32>().read_unaligned(), *bytes.add(at + 8))
+        };
+        if size == 0 {
+            break;
+        }
+        if relationship == RelationCache as u32 && level == 3 {
+            caches += 1;
+        }
+        at += size as usize;
+    }
+    caches
+}
+
 /// The card the host device is made on (`hardware_adapter`; else the first
 /// adapter, where a device made with no adapter named is), its name and LUID.
 fn default_adapter() -> Option<(String, windows::Win32::Foundation::LUID)> {

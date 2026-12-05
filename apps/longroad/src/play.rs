@@ -1,7 +1,9 @@
 //! `longroad play`, and `longroad` started with no command at all (a double
 //! click): the title with the settings Longroad plays with, so that the
 //! program alone, put beside the title's `game_scarlett_master.exe`, is all
-//! there is to start. What `scripts\launch.ps1` does, built in.
+//! there is to start. What `scripts\play-longroad.ps1` does (through
+//! `scripts\launch.ps1`), built in: the same switches, and those it sets by
+//! the card and the processor (`Pc`; ray tracing only when asked).
 //!
 //! Nothing is written beside the program or into the title's folder: the
 //! settings the F1 menu saves (`longroad-settings.txt`), the logs and NVIDIA's
@@ -50,9 +52,32 @@ const FETCH_D3D12: &str = include_str!("../../../scripts/get-d3d12.ps1");
 /// The two AMD files FSR 3 frame generation loads.
 const FSR_FILES: [&str; 2] = ["amd_fidelityfx_loader_dx12.dll", "amd_fidelityfx_framegeneration_dx12.dll"];
 
-/// The settings the title is started with (`scripts\launch.ps1` has
-/// the same, with what each is for).
+/// The settings the title is started with on every PC: what
+/// `scripts\play-longroad.ps1` starts it with (its own and `scripts\launch.ps1`'s,
+/// with what each is for), but for three things. On cards of 12.5 GB or less the
+/// texture passes keep foxhound's 8 ms (the launcher leaves them to the code).
+/// Ray tracing is not turned on by itself here (`--set LONGROAD_HW_RT=1`; see
+/// `settings`). And the frame cap is this program's `--fps`. What depends on the
+/// card and the processor is in `settings` (`Pc`).
 const SETTINGS: &[(&str, &str)] = &[
+    // (play-longroad.ps1's own, the same on every card; until 12-05 these were the launcher's only)
+    // Guarded textures nothing wrote are hashed every 64th frame, not every 8th
+    ("LONGROAD_TEXTURE_HASH_EVERY", "64"),
+    // The next submission prepared while the last is sent
+    ("LONGROAD_SUBMIT_SPLIT", "1"),
+    ("LONGROAD_OFF_LINE", "1"),
+    // The title's write faults handled beside the guards
+    ("LONGROAD_FAULT_UNLOCKED", "1"),
+    ("LONGROAD_STORE_BESIDE", "1"),
+    ("LONGROAD_COPY_BESIDE", "1"),
+    // Pipelines: wait at most 30 ms for one, 12 makers at normal priority
+    ("LONGROAD_PIPELINE_WAIT_MS", "30"),
+    ("LONGROAD_PIPELINE_LOWEST", "0"),
+    ("LONGROAD_PIPELINE_WORKERS", "12"),
+    ("LONGROAD_PIPELINE_SLOW", "0"),
+    // Water tiles with local lights (a car's own lights) lit as plain water tiles, as foxhound
+    // does: without it the shallows and banks beside water near the car went black
+    ("LONGROAD_WATER_LOCAL_PLAIN", "1"),
     // Submission and copy machinery
     ("LONGROAD_THIN", "1"),
     ("LONGROAD_JOIN_PARTS", "8"),
@@ -62,7 +87,8 @@ const SETTINGS: &[(&str, &str)] = &[
     ("LONGROAD_CARD_REHASH_RUNS", "1"),
     ("LONGROAD_JOIN_COPIES", "1"),
     ("LONGROAD_CARD_STEPS", "2"),
-    ("LONGROAD_CARD_AWAKE", "1"),
+    // The card not kept awake (the launcher's; launch.ps1 alone had 1)
+    ("LONGROAD_CARD_AWAKE", "0"),
     ("LONGROAD_CARD_BUFFERS_MIN_KB", "64"),
     ("LONGROAD_INDIRECT_WINDOW", "1"),
     ("LONGROAD_INDIRECT_BATCH", "2"),
@@ -104,8 +130,13 @@ const SETTINGS: &[(&str, &str)] = &[
     ("LONGROAD_AMBIENT_SPECULAR", "1"),
     // Pixel programs keep the console's early depth test
     ("LONGROAD_EARLY_DEPTH", "1"),
-    // Left out: the decal heap's defragmentation and the heat-haze pass
-    ("LONGROAD_LEAVE_OUT", "02384a60fda6f2d0,731a39171b568298"),
+    // The decal heap's defragmentation and the heat-haze pass are drawn (they were left out here,
+    // LONGROAD_LEAVE_OUT, until 12-05; the launcher draws them since 7076b9d: since the exact fold
+    // of 2026-12-03 they cost no frame time and look right at exhausts)
+    // M0-indexed waterfall loops not run once for every lane (Darner de329bf, on in the code; the
+    // same picture either way): on an RTX 5080 that cost 2.0 ms a frame at the save's railing view
+    // and 3.8 at the yard (night-wf, 2026-12-04)
+    ("LONGROAD_MOVREL_WATERFALL", "0"),
     // Pipelines the title makes are written down, for `longroad warm`
     ("LONGROAD_PIPELINE_BOOK", "1"),
     // Memory stack (skornuta): texture slots left unused are given back, old command allocators
@@ -305,10 +336,33 @@ fn parse_menu(text: &str) -> Vec<(String, String)> {
         .collect()
 }
 
+/// What a start's settings depend on of this PC, as `scripts\play-longroad.ps1`
+/// reads it: the PCI vendor and own memory of the card the title runs on, and
+/// the processor's level-3 caches (0: not known).
+#[derive(Clone, Copy, Debug, Default)]
+struct Pc {
+    vendor: u32,
+    card_memory: u64,
+    l3_caches: usize,
+}
+
+const NVIDIA: u32 = 0x10de;
+
+/// Own memory over which a card keeps its textures (the launcher's "over 12.5 GB",
+/// in its gigabytes of 2^30 bytes): a 16 GB card's 15.6 to 15.9, not a 12 GB one's.
+const CARD_BIG: u64 = 25 << 29;
+
+impl Pc {
+    fn this() -> Pc {
+        let (vendor, card_memory) = longroad_hle::streamline::adapter_vendor_memory().unwrap_or((0, 0));
+        Pc { vendor, card_memory, l3_caches: longroad_hle::streamline::level3_caches() }
+    }
+}
+
 /// The settings of a start and whether it is the Series S profile: the
-/// options, what the menu saved over them (`menu`), `--set` over both.
-/// `streamline`: the folder with NVIDIA's files, if there is one.
-fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (BTreeMap<String, String>, bool) {
+/// options and this PC (`pc`), what the menu saved over them (`menu`),
+/// `--set` over both. `streamline`: the folder with NVIDIA's files, if there is one.
+fn settings(o: &Play, pc: &Pc, menu: &[(String, String)], streamline: Option<&Path>) -> (BTreeMap<String, String>, bool) {
     let saved = |k: &str| menu.iter().rev().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
     let series_s = saved("LONGROAD_MENU_CONSOLE").map_or(o.series_s, |c| c == "series-s");
     let res = saved("LONGROAD_MENU_RES").filter(|r| RESOLUTIONS.contains(r)).unwrap_or(&o.res);
@@ -342,6 +396,29 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
 
     let mut s: BTreeMap<String, String> = SETTINGS.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
     let mut set = |k: &str, v: &str| drop(s.insert(k.to_owned(), v.to_owned()));
+    // This PC, as the launcher sets it (measured on an RTX 5080 16 GB and a Ryzen 9 5950X).
+    if pc.card_memory > CARD_BIG {
+        // Texture streaming for cards over 12.5 GB (frame generation, below, leaves textures less room)
+        set("LONGROAD_TEXSPK_PASS_MS", "16");
+        set("LONGROAD_TEXTURE_CATCHUP", "1");
+        set("LONGROAD_TEXTURE_STAGE_MS", "24");
+        set("LONGROAD_TEXTURE_ROOM_PERCENT", "90");
+        if pc.vendor == NVIDIA {
+            // The title's graphics heap as watched private memory with a write-only twin on the
+            // card (night-soak, 2026-12-05: 34-35 ms a frame at the save's railing view against 46-49)
+            set("LONGROAD_HEAP_TWIN", "1");
+        }
+    }
+    if pc.vendor == NVIDIA {
+        // A list holds what its tables' views show, not each slot (night-hold, 2026-12-04)
+        set("LONGROAD_LIST_KEEPS", "1");
+    }
+    if pc.l3_caches >= 2 {
+        // Our threads and the driver's on the die the game uses least, with 8 list translators
+        // (night-thin, 2026-12-04)
+        set("LONGROAD_OTHER_LLC", "1");
+        set("LONGROAD_THIN_THREADS", "8");
+    }
     if !series_s {
         match res {
             "1440" => set("LONGROAD_NATIVE_1440P", "1"),
@@ -398,8 +475,15 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
             s.insert(k.clone(), v.clone());
         }
     }
-    for (k, v) in o.more.iter().filter_map(|m| m.split_once('=')) {
-        s.insert(k.trim().to_owned(), v.trim().to_owned());
+    // With the card's ray tracing, the title's own light: no stand-in estimate of the indirect
+    // light (the launcher's rule; `--set LONGROAD_AMBIENT=...` still has the last word).
+    let more = || o.more.iter().filter_map(|m| m.split_once('=')).map(|(k, v)| (k.trim(), v.trim()));
+    let rt = more().rfind(|(k, _)| *k == "LONGROAD_HW_RT").map_or(s.get("LONGROAD_HW_RT").map(String::as_str), |(_, v)| Some(v));
+    if rt == Some("1") {
+        s.insert("LONGROAD_AMBIENT".to_owned(), "0".to_owned());
+    }
+    for (k, v) in more() {
+        s.insert(k.to_owned(), v.to_owned());
     }
     // For the menu: what it shows as the current choices.
     let mut set = |k: &str, v: &str| drop(s.insert(k.to_owned(), v.to_owned()));
@@ -877,7 +961,7 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
         offer_dlss(picked.is_some_and(|d| DLSS_MODES.contains(&d)));
     }
     let streamline = streamline_dir(&here);
-    let (mut s, series_s) = settings(o, &menu, streamline.as_deref());
+    let (mut s, series_s) = settings(o, &Pc::this(), &menu, streamline.as_deref());
     // FSR 3 made ready: AMD's files, asked for only where they would be used (FSR 3 chosen,
     // or a card without DLSS Frame Generation).
     if s.contains_key("LONGROAD_FSR_FRAMEGEN") {
@@ -1000,6 +1084,113 @@ pub(crate) fn hold_window() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `super::settings` on a PC nothing is known of (no card-dependent settings).
+    fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (BTreeMap<String, String>, bool) {
+        super::settings(o, &Pc::default(), menu, streamline)
+    }
+
+    /// The PC the launcher's settings were measured on: an RTX 5080 (16 GB, DXGI's 15.6 GiB)
+    /// and a Ryzen 9 5950X (two dies).
+    const OURS: Pc = Pc { vendor: NVIDIA, card_memory: 16_759_390_208, l3_caches: 2 };
+
+    /// What `scripts\play-longroad.ps1` starts the title with on that PC (its launcher log,
+    /// 2026-12-05 05:29, 7076b9d), less what the options decide (DLSS, the frame cap, the
+    /// picture's size, ray tracing) and the launcher's own bookkeeping.
+    #[test]
+    fn the_launchers_settings_on_our_pc() {
+        let (s, _) = super::settings(&options(), &OURS, &[], None);
+        let get = |k: &str| s.get(k).map(String::as_str);
+        for (k, v) in [
+            ("LONGROAD_TEXTURE_HASH_EVERY", "64"),
+            ("LONGROAD_SUBMIT_SPLIT", "1"),
+            ("LONGROAD_OFF_LINE", "1"),
+            ("LONGROAD_FAULT_UNLOCKED", "1"),
+            ("LONGROAD_STORE_BESIDE", "1"),
+            ("LONGROAD_COPY_BESIDE", "1"),
+            ("LONGROAD_PIPELINE_WAIT_MS", "30"),
+            ("LONGROAD_PIPELINE_LOWEST", "0"),
+            ("LONGROAD_PIPELINE_WORKERS", "12"),
+            ("LONGROAD_PIPELINE_SLOW", "0"),
+            ("LONGROAD_CARD_AWAKE", "0"),
+            ("LONGROAD_PASSES_HOT", "1"),
+            ("LONGROAD_HELPER_PRIORITY", "1"),
+            ("LONGROAD_WATER_LOCAL_PLAIN", "1"),
+            ("LONGROAD_MOVREL_WATERFALL", "0"),
+            ("LONGROAD_TEXSPK_PASS_MS", "16"),
+            ("LONGROAD_TEXTURE_CATCHUP", "1"),
+            ("LONGROAD_TEXTURE_STAGE_MS", "24"),
+            ("LONGROAD_TEXTURE_ROOM_PERCENT", "90"),
+            ("LONGROAD_HEAP_TWIN", "1"),
+            ("LONGROAD_LIST_KEEPS", "1"),
+            ("LONGROAD_OTHER_LLC", "1"),
+            ("LONGROAD_THIN_THREADS", "8"),
+            ("LONGROAD_SLOT_EVICT", "1"),
+            ("LONGROAD_WINDOWS_BAR_MB", "4096"),
+            ("LONGROAD_LAZY_BACKS", "1"),
+            ("LONGROAD_LIST_POOL_MOST", "192"),
+            ("LONGROAD_TEX_PARK", "auto"),
+            ("LONGROAD_PAGE_WINDOWS", "1"),
+            ("LONGROAD_AMBIENT", "0.8"),
+            ("LONGROAD_AMBIENT_SPECULAR", "1"),
+        ] {
+            assert_eq!(get(k), Some(v), "{k}");
+        }
+        // the full picture: nothing left out
+        assert_eq!(get("LONGROAD_LEAVE_OUT"), None);
+        // nor the software structure builder ("slow, broken")
+        assert_eq!(get("LONGROAD_BVH_BUILDER"), None);
+    }
+
+    #[test]
+    fn smaller_cards_and_one_die() {
+        // a 12 GB NVIDIA card (DXGI's 11.7 GiB) on one die: the list hold only
+        let pc = Pc { vendor: NVIDIA, card_memory: 12_557_746_176, l3_caches: 1 };
+        let (s, _) = super::settings(&options(), &pc, &[], None);
+        let get = |k: &str| s.get(k).map(String::as_str);
+        assert_eq!(get("LONGROAD_LIST_KEEPS"), Some("1"));
+        assert_eq!((get("LONGROAD_HEAP_TWIN"), get("LONGROAD_TEXTURE_ROOM_PERCENT")), (None, None));
+        assert_eq!((get("LONGROAD_TEXSPK_PASS_MS"), get("LONGROAD_TEXTURE_CATCHUP")), (Some("8"), Some("0")));
+        assert_eq!((get("LONGROAD_OTHER_LLC"), get("LONGROAD_THIN_THREADS")), (None, None));
+        // a 16 GB AMD card on two dies: textures kept, no twin, no list hold (measured on NVIDIA)
+        let pc = Pc { vendor: 0x1002, card_memory: 17_163_091_968, l3_caches: 2 };
+        let (s, _) = super::settings(&options(), &pc, &[], None);
+        let get = |k: &str| s.get(k).map(String::as_str);
+        assert_eq!((get("LONGROAD_TEXTURE_ROOM_PERCENT"), get("LONGROAD_TEXTURE_STAGE_MS")), (Some("90"), Some("24")));
+        assert_eq!((get("LONGROAD_HEAP_TWIN"), get("LONGROAD_LIST_KEEPS")), (None, None));
+        assert_eq!(get("LONGROAD_THIN_THREADS"), Some("8"));
+        // frame generation on leaves textures less room, on any card
+        let mut o = options();
+        o.framegen = Some(2);
+        let (s, _) = super::settings(&o, &OURS, &[], Some(Path::new("x")));
+        assert_eq!(s.get("LONGROAD_TEXTURE_ROOM_PERCENT").map(String::as_str), Some("80"));
+    }
+
+    #[test]
+    fn ray_tracing_takes_the_stand_in_light_off() {
+        let mut o = options();
+        o.more = vec!["LONGROAD_HW_RT=1".to_owned()];
+        let (s, _) = super::settings(&o, &OURS, &[], None);
+        assert_eq!((s.get("LONGROAD_HW_RT").map(String::as_str), s.get("LONGROAD_AMBIENT").map(String::as_str)), (Some("1"), Some("0")));
+        // from the menu's file too
+        let (s, _) = super::settings(&options(), &OURS, &parse_menu("LONGROAD_HW_RT=1\r\n"), None);
+        assert_eq!(s.get("LONGROAD_AMBIENT").map(String::as_str), Some("0"));
+        // `--set` has the last word
+        o.more.push("LONGROAD_AMBIENT=0.5".to_owned());
+        let (s, _) = super::settings(&o, &OURS, &[], None);
+        assert_eq!(s.get("LONGROAD_AMBIENT").map(String::as_str), Some("0.5"));
+        // off: the stand-in stays
+        o.more = vec!["LONGROAD_HW_RT=0".to_owned()];
+        let (s, _) = super::settings(&o, &OURS, &parse_menu("LONGROAD_HW_RT=1\r\n"), None);
+        assert_eq!(s.get("LONGROAD_AMBIENT").map(String::as_str), Some("0.8"));
+    }
+
+    /// The two queries the settings depend on answer on any PC (a runner without a card: none).
+    #[test]
+    fn this_pc_is_read() {
+        let pc = Pc::this();
+        assert!(pc.l3_caches <= 256 && (pc.vendor != 0 || pc.card_memory == 0), "{pc:?}");
+    }
 
     fn options() -> Play {
         Play {
