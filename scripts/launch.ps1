@@ -95,8 +95,13 @@ $settings = @{
     LONGROAD_AMBIENT = '0.8'; LONGROAD_AMBIENT_AIR = '1.5'; LONGROAD_AMBIENT_SPECULAR = '1'
     # Pixel programs keep the console's early depth test
     LONGROAD_EARLY_DEPTH = '1'
-    # Left out: the decal heap's defragmentation (5.6 ms of GPU a frame) and the heat-haze pass (smeared blocks)
-    LONGROAD_LEAVE_OUT = '02384a60fda6f2d0,731a39171b568298'
+    # The decal heap's defragmentation and the heat-haze pass are drawn (they were left out, LONGROAD_LEAVE_OUT =
+    # '02384a60fda6f2d0,731a39171b568298', while they cost 5.6 ms of GPU a frame and showed smeared blocks): since the
+    # exact fold of 2026-12-03 they cost no frame time (night-fid, 2026-12-04) and look right at exhausts (12-05).
+    # M0-indexed waterfall loops run as the console runs them, not proven and run once for every lane (Darner de329bf,
+    # on in the code; the same picture either way): on an RTX 5080 that cost 2.0 ms a frame at the save's railing view
+    # and 3.8 at the yard (night-wf, 2026-12-04, A B B A), and the card is what limits a frame now.
+    LONGROAD_MOVREL_WATERFALL = '0'
     # Pipelines the title makes are written down, so `longroad warm` can make them ahead
     LONGROAD_PIPELINE_BOOK = '1'
     # Memory stack (skornuta): unused texture slots given back, old allocators taken anew, small buffers packed

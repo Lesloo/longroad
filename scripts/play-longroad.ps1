@@ -284,14 +284,27 @@ if ($vramGb -gt 12.5) {
     $set.LONGROAD_TEXSPK_PASS_MS = '16'; $set.LONGROAD_TEXTURE_CATCHUP = '1'; $set.LONGROAD_TEXTURE_STAGE_MS = '24'
     $set.LONGROAD_TEXTURE_ROOM_PERCENT = '90'
     $memoryWhy = 'textures kept on the card (over 12 GB)'
+    if ($vendor -eq 'Nvidia') {
+        # The title's graphics heap as watched private memory with a write-only twin on the card (174 MB of it):
+        # with list hold and 8 list threads, 34-35 ms a frame at the save's railing view against main's 46-49,
+        # level over 35 minutes standing (night-soak, 2026-12-05, RTX 5080 16 GB). Measured on NVIDIA over 12 GB.
+        $set.LONGROAD_HEAP_TWIN = '1'
+        $memoryWhy += ', the graphics heap twinned on the card'
+    }
 } else {
     $memoryWhy = 'lighter memory handling (12 GB or less)'
 }
+if ($vendor -eq 'Nvidia') {
+    # A list holds what its tables' views show, not each slot (night-hold, 2026-12-04: -1.2 ms at the railing,
+    # -2.0 at the yard, picture the same). Measured on NVIDIA.
+    $set.LONGROAD_LIST_KEEPS = '1'
+}
 $cpuWhy = ''
 if ($dies -ge 2) {
-    # Our threads and the driver's on the die the game uses least, with 6 list translators (after KyleS98/
-    # VIctory-Neo's own-CPUs switch; measured on a Ryzen 9 5950X).
-    $set.LONGROAD_OTHER_LLC = '1'; $set.LONGROAD_THIN_THREADS = '6'
+    # Our threads and the driver's on the die the game uses least (after KyleS98/VIctory-Neo's own-CPUs switch;
+    # measured on a Ryzen 9 5950X), with 8 list translators: they beat 6 at every view (night-thin, 2026-12-04:
+    # yard 21.1-21.5 fps against 18.8-18.9).
+    $set.LONGROAD_OTHER_LLC = '1'; $set.LONGROAD_THIN_THREADS = '8'
     $cpuWhy = "$dies dies: longroad's threads on the second"
 } else {
     $cpuWhy = if ($dies -eq 1) { 'one die: threads left as they are' } else { 'layout unknown: threads left as they are' }
