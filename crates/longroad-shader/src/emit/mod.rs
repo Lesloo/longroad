@@ -125,7 +125,7 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use bitcode::census;
 pub use sampler::StaticSampler;
-pub use lower::{host_settings, set_host_max_wave, set_host_rdna};
+pub use lower::{host_settings, set_host_max_wave, set_host_nvidia, set_host_rdna};
 pub use rect::rect_list_gs;
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
@@ -308,7 +308,49 @@ pub fn rdna_float() -> u32 {
     })
 }
 
-/// The bits of [`rdna_float`].
+/// On an NVIDIA host ([`set_host_nvidia`]), and only when `LONGROAD_HOST_FLOAT`
+/// asks: which of [`rdna`]'s forms are written there too, each kept only where
+/// it gives the console's result to the bit on the card
+/// (`valu_tests::nvidia_forms_give_what_the_spelled_out_ones_give`). The legacy
+/// product then asks its factors whether one is 0 even where they are finite
+/// ([`rdna::ZERO_SIGN`]), so its zeros are the hardware's. Never
+/// [`rdna::FRACT`] (hosts whose Frc gives 1.0).
+///
+/// From HUAXIANs/VIctory-RTX 7ef45ba4 (`DARNER_HOST_FLOAT`, on Darner; GPL-3.0),
+/// itself from readmet3xt-lab/foxhound 9b11fac5 via KyleS98/VIctory-Neo e23accf
+/// and Corgansm/victory-corgi f9cf4cb3. Measured there: on an RTX 4070 SUPER (a
+/// night drive replayed turn by turn) in two of four replays the title's
+/// pipelines 50.7 -> 40.3 and 44.4 -> 36.5 ms,
+/// `CS_GatherRaymarchedLocalLightsClassified30` 5.0 -> 1.2 ms (MAX_MIN and
+/// MED3) and `TL_PS_NoDir` 4.1 -> 0.2 ms (LEGACY with ZERO_SIGN); on an RTX
+/// 3090 Ti the cell 33.2 -> 33.9 fps. The forms gave the spelled-out ones' bits
+/// on a 3090 Ti, 3080 Ti, 4080 and 5070 Ti (2,925 results on the last two).
+///
+/// Off unless set (unset or `0`: the spelled-out forms, as before): it changes
+/// every translation, and its gains were measured on other cards and another
+/// build. `1`: all of [`HOST_FLOAT_ALL`]; any other number (decimal or `0x`
+/// hex): those of its bits. Part of the translation: the shader cache keys on
+/// it ([`host_settings`]).
+pub fn host_float() -> u32 {
+    static BITS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *BITS.get_or_init(|| parse_host_float(std::env::var("LONGROAD_HOST_FLOAT").ok().as_deref()))
+}
+
+/// Every form [`host_float`] may write on an NVIDIA card.
+pub const HOST_FLOAT_ALL: u32 = rdna::MAX_MIN | rdna::LEGACY | rdna::MED3 | rdna::ZERO_SIGN;
+
+/// `LONGROAD_HOST_FLOAT`'s value ([`host_float`]): unset, empty or `0` =>
+/// none; `1` => all of [`HOST_FLOAT_ALL`]; otherwise those of its bits. Pure,
+/// for testing.
+fn parse_host_float(value: Option<&str>) -> u32 {
+    match value.map(str::trim) {
+        None | Some("") => 0,
+        Some("1") => HOST_FLOAT_ALL,
+        other => parse_set(other, 0, HOST_FLOAT_ALL),
+    }
+}
+
+/// The bits of [`rdna_float`] (and of [`host_float`]).
 pub mod rdna {
     /// `v_max_f32` and the like: the host's FMax and FMin, without the code
     /// that orders -0 below +0.
@@ -322,6 +364,11 @@ pub mod rdna {
     pub const MED3: u32 = 4;
     /// `v_fract_f32`: the host's Frc as it is.
     pub const FRACT: u32 = 8;
+    /// With [`LEGACY`]: the product is +0 exactly where a factor is 0, asked
+    /// of the factors, so a product of two numbers that are not 0 keeps the
+    /// -0 it may round to, as on the console (NVIDIA's forms,
+    /// [`super::host_float`]). Not one of [`ALL`].
+    pub const ZERO_SIGN: u32 = 16;
     pub const ALL: u32 = 15;
 }
 
@@ -367,7 +414,7 @@ pub fn translation_fingerprint() -> Vec<u8> {
     out.push(u8::from(cfg!(debug_assertions)));
     out.extend_from_slice(&switch_values());
     out.extend_from_slice(&lower::host_max_wave().to_le_bytes());
-    out.extend_from_slice(&lower::host_rdna().to_le_bytes());
+    out.extend_from_slice(&lower::host_key().to_le_bytes());
     out.extend_from_slice(&shader::view_heap_limit().to_le_bytes());
     out.extend_from_slice(&shader::raw_views().to_le_bytes());
     out.extend_from_slice(&loop_limit().to_le_bytes());
@@ -1852,6 +1899,52 @@ mod tests {
         assert_eq!(parse_shader_opt(Some("511")), all);
         assert_eq!(parse_shader_opt(Some("0xffffffff")), all);
         assert_eq!(parse_shader_opt(Some("on")), usual);
+    }
+
+    /// `LONGROAD_HOST_FLOAT` is off unless set; `1` is all of
+    /// `HOST_FLOAT_ALL`; another number picks some of its bits; never `FRACT`.
+    #[test]
+    fn the_host_float_switch_is_off_unless_set() {
+        use super::rdna::{FRACT, LEGACY, MAX_MIN, MED3, ZERO_SIGN};
+        let parse = super::parse_host_float;
+        let all = super::HOST_FLOAT_ALL;
+        assert_eq!(all, MAX_MIN | LEGACY | MED3 | ZERO_SIGN);
+        assert_eq!(all & FRACT, 0, "never the host's Frc");
+        for off in [None, Some(""), Some("0"), Some("off"), Some("-1"), Some("0x")] {
+            assert_eq!(parse(off), 0, "{off:?}");
+        }
+        for on in [Some("1"), Some(" 1 ")] {
+            assert_eq!(parse(on), all, "{on:?}");
+        }
+        assert_eq!(parse(Some("0x1")), MAX_MIN);
+        assert_eq!(parse(Some("4")), MED3);
+        assert_eq!(parse(Some("18")), LEGACY | ZERO_SIGN);
+        assert_eq!(parse(Some("0x12")), LEGACY | ZERO_SIGN);
+        assert_eq!(parse(Some("8")), 0, "FRACT is left out");
+        assert_eq!(parse(Some("0xffffffff")), all);
+    }
+
+    /// The host's float forms are in the cache's key (`host_settings`): with
+    /// NVIDIA's forms and without them the keys differ, with none the key is
+    /// as before (0), and an RDNA host's bits are keyed as before.
+    #[test]
+    fn host_float_forms_are_in_the_key() {
+        let key = |forms: Option<u32>| {
+            super::lower::TEST_FORMS.set(forms);
+            let settings = super::host_settings();
+            super::lower::TEST_FORMS.set(None);
+            settings
+        };
+        let (off, on) = (key(Some(0)), key(Some(super::HOST_FLOAT_ALL)));
+        assert_ne!(off, on);
+        assert_eq!(off[3], 0);
+        assert_eq!(on[3], super::HOST_FLOAT_ALL << 8);
+        assert_eq!(off[..3], on[..3], "only the float forms differ");
+        assert_ne!(key(Some(super::rdna::LEGACY)), key(Some(super::rdna::LEGACY | super::rdna::ZERO_SIGN)));
+        super::lower::TEST_RDNA.set(Some(super::rdna::ALL));
+        let rdna = super::host_settings();
+        super::lower::TEST_RDNA.set(None);
+        assert_eq!(rdna[3], super::rdna::ALL, "an RDNA host keys as before");
     }
 
     #[test]

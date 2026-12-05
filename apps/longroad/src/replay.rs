@@ -469,6 +469,8 @@ fn retranslate(folder: &std::path::Path, into: &std::path::Path, view_limit: u32
     let wave = std::env::var("LONGROAD_HOST_WAVE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(64);
     longroad_shader::emit::set_host_max_wave(wave);
     longroad_shader::emit::set_host_rdna(std::env::var_os("LONGROAD_HOST_RDNA").is_none_or(|v| v != "0"));
+    // (`LONGROAD_HOST_NVIDIA=1`: as for an NVIDIA card, `LONGROAD_HOST_FLOAT`.)
+    longroad_shader::emit::set_host_nvidia(std::env::var_os("LONGROAD_HOST_NVIDIA").is_some_and(|v| v == "1"));
     longroad_shader::emit::set_view_heap_limit(view_limit);
     longroad_shader::emit::set_raw_views(raw_views);
     let all: Vec<_> = wanted.iter().collect();

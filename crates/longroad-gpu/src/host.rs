@@ -1071,6 +1071,12 @@ fn create() -> anyhow::Result<Host> {
             // (RDNA has waves of 32 and 64, the vendor's older cards of 64 alone.)
             let amd = crate::indirect::amd(&device);
             longroad_shader::emit::set_host_rdna(amd && o1.WaveLaneCountMin == 32 && o1.WaveLaneCountMax == 64);
+            // NVIDIA: the console's float forms `LONGROAD_HOST_FLOAT` asks for (off unless set).
+            let nvidia = crate::indirect::nvidia(&device);
+            longroad_shader::emit::set_host_nvidia(nvidia);
+            if nvidia && longroad_shader::emit::host_float() != 0 {
+                tracing::info!(bits = longroad_shader::emit::host_float(), "the console's float forms written as the card's own (LONGROAD_HOST_FLOAT)");
+            }
         }
         // Every translated shader is SM 6.6: below it each pipeline is refused (E_INVALIDARG),
         // and the title falls over within seconds (Windows 10's own D3D12, 2026-11-27).
