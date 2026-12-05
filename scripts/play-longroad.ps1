@@ -298,6 +298,11 @@ if ($vendor -eq 'Nvidia') {
     # A list holds what its tables' views show, not each slot (night-hold, 2026-12-04: -1.2 ms at the railing,
     # -2.0 at the yard, picture the same). Measured on NVIDIA.
     $set.LONGROAD_LIST_KEEPS = '1'
+    # The console's float max/min, legacy product and med3 written as the card's own instructions where the card gives
+    # the same bits (from HUAXIANs/VIctory-RTX): A B B A standing with RT on, 4K DLSS Quality (night-float, 2026-12-05):
+    # 26.2 fps against 23.5, 1% low 10.3 against 8.7, GPU 34.1 ms a frame against 37.1, the same picture; the bit test
+    # on the RTX 5080 gave 0 of 2,925 cases different. A new shader cache key: the shaders are made again once.
+    $set.LONGROAD_HOST_FLOAT = '1'
 }
 $cpuWhy = ''
 if ($dies -ge 2) {
